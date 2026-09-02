@@ -6,6 +6,11 @@
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
+	<!-- actool only injects the nested CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName (which
+	     satisfies iOS validation) — App Store Connect additionally requires this flat top-level key
+	     for watchOS apps specifically, and actool never adds it there. -->
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleInfoDictionaryVersion</key>
