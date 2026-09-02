@@ -2,31 +2,42 @@ import Foundation
 import Combine
 import SwiftUI
 
-final class WatchStore: ObservableObject {
-    @Published var snapshot: GlucoseSnapshot?
-    @Published var config: DisplayConfig
+final class WatchStore: NSObject, ObservableObject {
+    @Published private(set) var snapshot: GlucoseSnapshot?
+    @Published private(set) var config: DisplayConfig
 
-    private let sharedStore: SharedStore
-    private var timer: Timer?
+    // The watch is its own device — there is no App Group container shared with the phone here,
+    // this is just a local cache (backed by `.standard`, not the App Group suite) so the last
+    // known reading survives a relaunch until WatchConnectivity delivers a fresh one.
+    private let cache: SharedStore
+    // Fresh data arrives push-style via WatchConnectivityBridge, not on a cadence — this timer only
+    // ticks the UI (`minutesAgo` / stale warning) forward between pushes.
+    private var uiTickTimer: Timer?
 
-    init() {
-        let store = SharedStore()
-        self.sharedStore = store
+    override init() {
+        let store = SharedStore(defaults: .standard)
+        self.cache = store
         self.config = store.loadConfig()
         self.snapshot = store.loadSnapshot()
-        startPolling()
-    }
-
-    private func startPolling() {
-        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            self?.refresh()
+        super.init()
+        WatchConnectivityBridge.shared.onUpdate = { [weak self] snapshot, config in
+            self?.apply(snapshot: snapshot, config: config)
         }
-        RunLoop.main.add(timer!, forMode: .common)
+        startUiTick()
     }
 
-    func refresh() {
-        snapshot = sharedStore.loadSnapshot()
-        config = sharedStore.loadConfig()
+    private func apply(snapshot: GlucoseSnapshot, config: DisplayConfig) {
+        self.snapshot = snapshot
+        self.config = config
+        cache.saveSnapshot(snapshot)
+        cache.saveConfig(config)
+    }
+
+    private func startUiTick() {
+        uiTickTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        RunLoop.main.add(uiTickTimer!, forMode: .common)
     }
 
     var units: GlucoseUnits { config.units }

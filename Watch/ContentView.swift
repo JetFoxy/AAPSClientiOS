@@ -15,7 +15,6 @@ struct ContentView: View {
             .padding(.horizontal, 4)
         }
         .navigationTitle("AAPS")
-        .onAppear { store.refresh() }
     }
 
     private var glucoseCard: some View {

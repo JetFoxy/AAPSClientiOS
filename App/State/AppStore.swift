@@ -871,7 +871,8 @@ enum RefreshScope {
     /// the ActivityKit *push* budget and buys nothing without an APNs server, which this app does
     /// not have. Anyone raising the cadence is spending the local-update budget, not the push one.
     func updateSharedSnapshot(force: Bool = false) {
-        sharedStore.saveConfig(DisplayConfig(units: displayUnits, thresholds: thresholds))
+        let config = DisplayConfig(units: displayUnits, thresholds: thresholds)
+        sharedStore.saveConfig(config)
         var readingChanged = force
         if let latest = readings.first {
             let delta = readings.count >= 2 ? latest.mgdl - readings[1].mgdl : nil
@@ -883,6 +884,9 @@ enum RefreshScope {
                 activeProfilePercentage: activeProfileSwitch?.percentage
             )
             sharedStore.saveSnapshot(snap)
+            // App Group storage above is only visible to the widget extension (same device). The
+            // watch is a separate device and needs its own relay — see WatchConnectivityBridge.
+            WatchConnectivityBridge.shared.push(snapshot: snap, config: config)
 
             // Push the ladder back out on every confirmed reading, whatever the keep-alive mode. If
             // the process dies before the next one, the system delivers the rungs on our behalf —
