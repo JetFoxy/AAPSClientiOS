@@ -570,9 +570,15 @@ enum RefreshScope {
     private var lastRecentTreatmentSweep = Date.distantPast
 
     private func mergeReadings(_ fresh: [GlucoseReading]) {
-        var byDate: [Date: GlucoseReading] = [:]
-        for reading in readings { byDate[reading.date] = reading }
-        for reading in fresh { byDate[reading.date] = reading }
+        // Keyed by whole seconds, not the exact `Date` — the REST poll and the realtime socket can
+        // serialize the same CGM reading's timestamp with a sub-second jitter (float rounding through
+        // two different code paths), which under exact-`Date` keying inserted it twice a few
+        // milliseconds apart. The chart draws points in date order, so two near-identical points
+        // right next to each other showed up as the glucose curve doubling back on itself.
+        func key(_ reading: GlucoseReading) -> Int { Int(reading.date.timeIntervalSince1970.rounded()) }
+        var byDate: [Int: GlucoseReading] = [:]
+        for reading in readings { byDate[key(reading)] = reading }
+        for reading in fresh { byDate[key(reading)] = reading }
         readings = Array(byDate.values.sorted { $0.date > $1.date }.prefix(288))
     }
 
