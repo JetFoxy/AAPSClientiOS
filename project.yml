@@ -3,6 +3,11 @@ options:
   bundleIdPrefix: com.nightaps
   deploymentTarget:
     iOS: "16.0"
+    # Apple Watch Series 4 (Watch4,1, the oldest hardware WKApplication still installs on) tops out
+    # at watchOS 9.6.2. Without this, xcodegen leaves WATCHOS_DEPLOYMENT_TARGET unset and Xcode
+    # defaults it to the current SDK's version — the watch app then silently fails to be offered for
+    # install on any real watch older than that SDK, with no error anywhere to explain why.
+    watchOS: "9.0"
   generateEmptyDirectories: true
 configFiles:
   Debug: Config/Local.xcconfig
