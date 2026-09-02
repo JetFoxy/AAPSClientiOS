@@ -53,7 +53,7 @@ enum NsMapping {
                 absolute: num(d["absolute"]),
                 tempBasalPercent: intVal(d["percent"]),
                 mode: mode,
-                originalDurationMs: num(d["originalDuration"]).map { Int64($0) },
+                originalDurationMs: int64Val(d["originalDuration"]),
                 autoForced: boolVal(d["autoForced"]),
                 reasons: d["reasons"] as? String,
                 isValid: boolVal(d["isValid"]) ?? true
@@ -349,8 +349,27 @@ enum NsMapping {
         return nil
     }
 
+    // Int/Int64 share a width on every platform this app ships on, and `Int(Int64.max)` is not
+    // exactly representable as a `Double` — it rounds UP to 2^63, one past the real max. A guard
+    // written as `d <= Double(Int.max)` therefore lets `d == 2^63` through, and `Int64(2^63)` traps.
+    // The fix is a strict `<` against the exact power-of-two boundary, not the rounded literal.
+    // (The lower bound doesn't have this problem: `Int64.min` is `-2^63`, a power of two, so it
+    // round-trips through `Double` exactly.)
+    private static let int64UpperBoundExclusive = 9_223_372_036_854_775_808.0  // 2^63
+
     private static func intVal(_ value: Any?) -> Int? {
-        num(value).map { Int($0) }
+        guard let d = num(value), d.isFinite, d >= Double(Int.min), d < int64UpperBoundExclusive
+        else { return nil }
+        return Int(d)
+    }
+
+    /// Same range guard as `intVal`, for fields that are explicitly milliseconds and need the
+    /// wider range. NS is external input — a malformed or out-of-range number here must not crash
+    /// the app the way an unchecked `Int64(_:)` would.
+    private static func int64Val(_ value: Any?) -> Int64? {
+        guard let d = num(value), d.isFinite, d >= Double(Int64.min), d < int64UpperBoundExclusive
+        else { return nil }
+        return Int64(d)
     }
 
     private static func boolVal(_ value: Any?) -> Bool? {
