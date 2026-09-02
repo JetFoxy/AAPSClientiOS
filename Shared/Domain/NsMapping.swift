@@ -133,7 +133,9 @@ enum NsMapping {
             return DeviceStatusEntry(
                 date: date(from: ts),
                 iob: iobValue(active: active, iobObject: iobObj) ?? 0,
-                cob: cobValue(active: active) ?? 0
+                cob: cobValue(active: active) ?? 0,
+                variableSens: num(active?["variable_sens"]),
+                sensitivityRatio: num(active?["sensitivityRatio"])
             )
         }
     }

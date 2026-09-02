@@ -26,6 +26,8 @@ struct HomeView: View {
     @State private var showCarbsConfirm = false
     @State private var showIOB = false
     @State private var showCOB = false
+    @State private var showSens = false
+    @State private var showVSens = false
     @State private var eventType = "Site Change"
     @State private var eventNotes = ""
     @State private var eventGlucose = ""
@@ -53,7 +55,7 @@ struct HomeView: View {
                 if let err = refreshError {
                     Text(err).font(.caption2).foregroundColor(.red).padding(6).background(Color.red.opacity(0.1)).cornerRadius(6)
                 }
-                GlucoseChartView(store: store, selectedHours: $selectedHours, showIOB: $showIOB, showCOB: $showCOB, tappedTreatment: $tappedTreatment)
+                GlucoseChartView(store: store, selectedHours: $selectedHours, showIOB: $showIOB, showCOB: $showCOB, showSens: $showSens, showVSens: $showVSens, tappedTreatment: $tappedTreatment)
                 actionBar
                 if let msg = statusMessage {
                     Text(msg).foregroundColor(statusIsError ? .red : .green).font(.caption)

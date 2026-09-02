@@ -95,6 +95,12 @@ struct DeviceStatusEntry: Identifiable, Equatable {
     let date: Date
     let iob: Double
     let cob: Double
+    /// The dynamic/auto ISF actually applied this loop cycle (`openaps.enacted/suggested.variable_sens`,
+    /// in the profile's native glucose units). `nil` when the run didn't carry one (non-dynamic ISF).
+    let variableSens: Double?
+    /// Autosens/dynamic-ISF ratio for this loop cycle (`openaps.enacted/suggested.sensitivityRatio`,
+    /// e.g. 1.0 = normal). `nil` when the run didn't carry one.
+    let sensitivityRatio: Double?
 }
 
 struct Predictions: Equatable {
