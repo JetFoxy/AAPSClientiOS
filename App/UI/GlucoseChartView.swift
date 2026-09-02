@@ -7,7 +7,6 @@ struct GlucoseChartView: View {
     @Binding var showIOB: Bool
     @Binding var showCOB: Bool
     @Binding var showSens: Bool
-    @Binding var showVSens: Bool
     @Binding var tappedTreatment: Treatment?
 
     private var units: GlucoseUnits { store.displayUnits }
@@ -148,8 +147,7 @@ struct GlucoseChartView: View {
                 Spacer()
                 subChartToggle("IOB", active: showIOB, color: .blue) { showIOB.toggle() }
                 subChartToggle("COB", active: showCOB, color: .orange) { showCOB.toggle() }
-                subChartToggle("Sens", active: showSens, color: .mint) { showSens.toggle() }
-                subChartToggle("VSens", active: showVSens, color: .pink) { showVSens.toggle() }
+                subChartToggle("Sens", active: showSens, color: .mint, enabled: hasSensData) { showSens.toggle() }
             }
             Chart { chartContent }
                 .chartYScale(domain: yDomain)
@@ -183,8 +181,7 @@ struct GlucoseChartView: View {
                 .frame(height: 250)
             if showIOB && !statusInWindow.isEmpty { iobChart }
             if showCOB && !statusInWindow.isEmpty { cobChart }
-            if showSens && statusInWindow.contains(where: { $0.sensitivityRatio != nil }) { sensChart }
-            if showVSens && statusInWindow.contains(where: { $0.variableSens != nil }) { vsensChart }
+            if showSens && hasSensData { sensChart }
         }
     }
 
@@ -325,90 +322,87 @@ struct GlucoseChartView: View {
         }
     }
 
-    /// Autosens/dynamic-ISF ratio (`sensitivityRatio`), plotted as % deviation from a 100% baseline —
-    /// mirrors AndroidAPS's own SENSITIVITY graph series (`100 * (ratio - 1)`, pivoted at "no change").
-    private var sensChart: some View {
-        let ratios = statusInWindow.compactMap { $0.sensitivityRatio }
-        let maxDev = max(ratios.map { abs($0 * 100 - 100) }.max() ?? 0, 10)
-        let yRange = (100 - maxDev * 1.2)...(100 + maxDev * 1.2)
-        return Chart {
-            ForEach(statusInWindow.filter { $0.sensitivityRatio != nil }) { e in
-                AreaMark(
-                    x: .value("T", e.date),
-                    yStart: .value("base", 100.0),
-                    yEnd: .value("Ratio", (e.sensitivityRatio ?? 1) * 100)
-                )
-                .foregroundStyle(Color.mint.opacity(0.7))
-                .interpolationMethod(.monotone)
-            }
-            RuleMark(y: .value("Baseline", 100.0))
-                .foregroundStyle(Color.secondary.opacity(0.35))
-                .lineStyle(StrokeStyle(lineWidth: 0.5))
-        }
-        .chartXScale(domain: cutoff...chartXEnd)
-        .chartYScale(domain: yRange)
-        .chartXAxis(.hidden)
-        .chartYAxis {
-            AxisMarks(values: .automatic(desiredCount: 3)) { _ in
-                AxisGridLine().foregroundStyle(Color.white.opacity(0.1))
-                AxisValueLabel { EmptyView() }
-            }
-        }
-        .frame(height: 90)
-        .overlay(alignment: .topLeading) {
-            Text("Sens").font(.caption2).bold().foregroundColor(.mint)
-                .padding(.leading, 6).padding(.top, 4)
-        }
-    }
-
-    /// The dynamic ISF actually applied this cycle (`variable_sens`), converted to `displayUnits` —
-    /// a free-range absolute line, unlike the ratio-based `sensChart` above.
+    /// The dynamic ISF actually applied this cycle (`variable_sens`), converted to `displayUnits`.
     private func sensVal(_ raw: Double) -> Double {
         guard let profileUnits = store.profile?.units else { return raw }
         return convertUnit(value: raw, from: profileUnits, to: units)
     }
 
-    private var vsensChart: some View {
-        let vals = statusInWindow.compactMap { $0.variableSens }.map(sensVal)
-        let lo = vals.min() ?? 0
-        let hi = vals.max() ?? 1
-        let pad = max((hi - lo) * 0.15, sensVal(2))
-        let yRange = (lo - pad)...(hi + pad)
-        return Chart {
-            ForEach(statusInWindow.filter { $0.variableSens != nil }) { e in
-                LineMark(x: .value("T", e.date), y: .value("VSens", sensVal(e.variableSens ?? 0)))
-            }
-            .foregroundStyle(Color.pink)
-            .interpolationMethod(.monotone)
+    private var hasSensData: Bool {
+        statusInWindow.contains { $0.variableSens != nil || $0.sensitivityRatio != nil }
+    }
+
+    /// Combined ISF chart: `variable_sens` (pink, solid) drawn on its own true axis in `displayUnits`,
+    /// with the autosens/dynamic-ISF ratio (`sensitivityRatio`, mint, dashed) overlaid on the same
+    /// canvas by linearly rescaling its observed range onto the ISF axis — the two aren't the same
+    /// unit, so the dashed line's absolute Y position only encodes relative movement, not a value the
+    /// axis labels apply to (hence the min/max % caption instead of a second axis).
+    private var sensChart: some View {
+        let vsensVals = statusInWindow.compactMap { $0.variableSens }.map(sensVal)
+        let vLo = vsensVals.min() ?? 0
+        let vHi = vsensVals.max() ?? 1
+        let vPad = max((vHi - vLo) * 0.15, sensVal(2))
+        let yRange = (vLo - vPad)...(vHi + vPad)
+
+        let ratios = statusInWindow.compactMap { $0.sensitivityRatio }
+        let rLo = ratios.min() ?? 1
+        let rHi = ratios.max() ?? 1
+        let rSpan = max(rHi - rLo, 0.01)
+        func rescaledRatio(_ r: Double) -> Double {
+            yRange.lowerBound + (r - rLo) / rSpan * (yRange.upperBound - yRange.lowerBound)
         }
-        .chartXScale(domain: cutoff...chartXEnd)
-        .chartYScale(domain: yRange)
-        .chartXAxis(.hidden)
-        .chartYAxis {
-            AxisMarks(values: .automatic(desiredCount: 3)) { _ in
-                AxisGridLine().foregroundStyle(Color.white.opacity(0.1))
-                AxisValueLabel { EmptyView() }
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Chart {
+                ForEach(statusInWindow.filter { $0.variableSens != nil }) { e in
+                    LineMark(x: .value("T", e.date), y: .value("ISF", sensVal(e.variableSens ?? 0)), series: .value("s", "vsens"))
+                }
+                .foregroundStyle(Color.pink)
+                .interpolationMethod(.monotone)
+                if !ratios.isEmpty {
+                    ForEach(statusInWindow.filter { $0.sensitivityRatio != nil }) { e in
+                        LineMark(x: .value("T", e.date), y: .value("Ratio", rescaledRatio(e.sensitivityRatio ?? 1)), series: .value("s", "sens"))
+                    }
+                    .foregroundStyle(Color.mint)
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                }
             }
-        }
-        .frame(height: 90)
-        .overlay(alignment: .topLeading) {
-            Text("VSens").font(.caption2).bold().foregroundColor(.pink)
+            .chartXScale(domain: cutoff...chartXEnd)
+            .chartYScale(domain: yRange)
+            .chartXAxis(.hidden)
+            .chartYAxis {
+                AxisMarks(values: .automatic(desiredCount: 3)) { _ in
+                    AxisGridLine().foregroundStyle(Color.white.opacity(0.1))
+                    AxisValueLabel { EmptyView() }
+                }
+            }
+            .frame(height: 90)
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 6) {
+                    Text("ISF").font(.caption2).bold().foregroundColor(.pink)
+                    if !ratios.isEmpty {
+                        Text("Ratio \(Int(rLo * 100))–\(Int(rHi * 100))%").font(.caption2).bold().foregroundColor(.mint)
+                    }
+                }
                 .padding(.leading, 6).padding(.top, 4)
+            }
         }
     }
 
     // MARK: - Helpers
 
-    private func subChartToggle(_ label: String, active: Bool, color: Color, action: @escaping () -> Void) -> some View {
+    private func subChartToggle(_ label: String, active: Bool, color: Color, enabled: Bool = true, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label)
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(active ? color : Color.primary.opacity(0.1))
-                .foregroundColor(active ? .white : .primary)
+                .background(active && enabled ? color : Color.primary.opacity(0.1))
+                .foregroundColor(active && enabled ? .white : .primary)
                 .clipShape(Capsule())
         }
         .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.4)
     }
 
 }
