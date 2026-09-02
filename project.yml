@@ -55,6 +55,9 @@ targets:
         NSSupportsLiveActivitiesFrequentUpdates: true
     dependencies:
       - target: AAPSWidget
+      - target: AAPSWatch
+        embed: true
+        codeSignOnCopy: true
   AAPSWidget:
     type: app-extension
     platform: iOS
@@ -80,6 +83,24 @@ targets:
       PRODUCT_BUNDLE_IDENTIFIER: com.nightaps.aapsclientios.tests
     dependencies:
       - target: AAPSClientiOS
+  AAPSWatch:
+    type: application
+    platform: watchOS
+    sources:
+      - path: Watch
+      - path: Shared
+        excludes:
+          - "Domain/GlucoseActivityAttributes.swift"
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.nightaps.aapsclientios.watch
+      GENERATE_INFOPLIST_FILE: YES
+      INFOPLIST_FILE: Watch/Info.plist
+      CODE_SIGN_STYLE: Automatic
+      MARKETING_VERSION: "1.0"
+      CURRENT_PROJECT_VERSION: "14"
+      SUPPORTED_PLATFORMS: watchos watchsimulator
+      TARGETED_DEVICE_FAMILY: 4
+      SWIFT_VERSION: "5.9"
 # Declared explicitly so xcodegen writes them to xcshareddata. Without this block a
 # freshly generated project has no schemes at all until someone opens it in Xcode
 # (which autocreates them into gitignored xcuserdata) — so `xcodebuild -scheme` fails
@@ -104,3 +125,9 @@ schemes:
       config: Debug
       targets:
         - AAPSClientiOSTests
+  AAPSWatch:
+    build:
+      targets:
+        AAPSWatch: all
+    run:
+      config: Debug
