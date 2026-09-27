@@ -319,3 +319,43 @@
 /* Carbs-required notification */
 "status.carbs_required_title" = "Carbs needed";
 "status.carbs_required" = "%1$d g carbs needed within %2$d min";
+
+/* Graphs screen */
+"tab.graphs" = "Graphs";
+"graphs.title" = "Graphs";
+"graphs.range" = "Range";
+"graphs.coverage" = "Data only from %@";
+"graphs.glucose" = "Glucose";
+"graph.noData" = "No data from the master for this series";
+"graph.iob" = "Insulin on board";
+"graph.absIob" = "Abs IOB";
+"graph.cob" = "Carbs on board";
+"graph.bgi" = "Blood glucose impact";
+"graph.deviation" = "Deviation";
+"graph.basalIob" = "Basal IOB";
+"graph.activityIob" = "Activity IOB";
+"graph.sensitivity" = "Sensitivity ratio";
+"graph.dynamicISF" = "Dynamic ISF";
+"graph.basalRate" = "Basal rate";
+"graph.insulin" = "Insulin";
+"graph.carbs" = "Carbs";
+
+/* Alarm rules */
+"alarm.schedule.always" = "Day & night";
+"alarm.schedule.day" = "Day only";
+"alarm.schedule.night" = "Night only";
+"alarm.rule_body" = "Glucose %1$d, limit %2$d";
+"alarm.rules_title" = "Alarms";
+"alarm.rules_caption" = "Each alarm is independent: two Low alarms with different limits can run side by side, and an alarm that recovers takes its notification back.";
+"alarm.rules_schedule" = "Night hours";
+"alarm.rules_day_start" = "Day starts";
+"alarm.rules_night_start" = "Night starts";
+"alarm.rules_no_data_note" = "No Data and Connection Lost are not configurable — they report the app's own link, not the glucose.";
+"alarm.rules_add" = "Add alarm";
+"alarm.rules_delete" = "Delete";
+"alarm.rules_enabled" = "Enabled";
+"alarm.rules_name" = "Name";
+"alarm.rules_threshold" = "Limit";
+"alarm.rules_snoozed" = "Snoozed";
+"alarm.new_rule" = "New alarm";
+"settings.thresholds_are_display_only" = "These limits draw the bands on the glucose chart, split Time in Range and colour the widget. Alarms are configured in Alarms.";

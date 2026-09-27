@@ -101,6 +101,24 @@ struct DeviceStatusEntry: Identifiable, Equatable {
     /// Autosens/dynamic-ISF ratio for this loop cycle (`openaps.enacted/suggested.sensitivityRatio`,
     /// e.g. 1.0 = normal). `nil` when the run didn't carry one.
     let sensitivityRatio: Double?
+    /// Blood glucose impact per 5 min, in the PROFILE's glucose units — parsed from the `reason`
+    /// sentence (`BGI:`), which oref writes through `convert_bg`. `nil` for a prose `reason` or a
+    /// master that publishes no sentence. Convert with the profile's units before display; see
+    /// `GraphSeries.glucoseVal`.
+    let bgi: Double?
+    /// Deviation (`reason`'s `Dev:`), in the PROFILE's glucose units — same caveat as `bgi`.
+    let deviation: Double?
+    /// Insulin from basal only (`openaps.iob.basaliob`), in units. Present as a component only when
+    /// the master uploads the `openaps.iob` block, which oref0 does and some AAPS versions omit.
+    let basalIob: Double?
+    /// Insulin from activity/carbs only (`openaps.iob.activity`), in units, same caveat.
+    let activityIob: Double?
+    /// The loop's target for this cycle, mg/dl (`targetBG` / `current_target`). Deliberately NOT read
+    /// from the `reason` sentence, whose `Target:` is in profile units.
+    let targetMgdl: Double?
+    /// Basal rate the master actually enacted (`openaps.enacted.rate`), U/h. The scheduled profile
+    /// rate is available separately from the profile, so the two together give a real high/low band.
+    let enactedBasalRate: Double?
 }
 
 struct Predictions: Equatable {
@@ -824,8 +842,59 @@ struct ConsumableThresholds: Equatable, Codable {
 /// survive an OOM kill or the BGProcessing resurrect path is not a snooze — the fresh engine re-fires
 /// the same Time-Sensitive alarm against the same reading minutes after the user silenced it.
 /// The raw values are a storage contract: never rename a case without a migration.
-enum AlarmType: String, Equatable, Hashable, CaseIterable {
+enum AlarmType: String, Equatable, Hashable, CaseIterable, Codable {
     case urgentLow, low, high, urgentHigh, noData, connectionLost, predictedLow
+
+    /// True for the types a user configures as an `AlarmRule`. `.noData` and `.connectionLost` are
+    /// deliberately NOT in the list: they describe the app's own link to the master rather than the
+    /// glucose, they have no meaningful threshold to type in (staleness has a single setting, a
+    /// dropped connection has none), and a user who silences "No Data" silences the one signal that
+    /// tells them the phone has stopped following at all.
+    var isConfigurable: Bool {
+        switch self {
+        case .urgentLow, .low, .high, .urgentHigh, .predictedLow: true
+        case .noData, .connectionLost: false
+        }
+    }
+
+    /// Lower wins. Trio orders its alert list the same way (`GlucoseAlertType.priority`) so that one
+    /// glucose event surfaces one alert, not one per breached threshold.
+    var priority: Int {
+        switch self {
+        case .urgentLow: 0
+        case .low: 1
+        case .predictedLow: 2
+        case .high: 3
+        case .urgentHigh: 4
+        case .noData, .connectionLost: 5
+        }
+    }
+
+    /// Sensible starting threshold when the user adds a rule of this type. Trio keeps an equivalent
+    /// per type (`GlucoseAlertType.defaultThresholdMgDL`); these are its Loop-derived values, which
+    /// are the same conservative numbers this app shipped with.
+    var defaultThresholdMgdl: Int {
+        switch self {
+        case .urgentLow: 55
+        case .low, .predictedLow: 70
+        case .high: 180
+        case .urgentHigh: 250
+        case .noData, .connectionLost: 0
+        }
+    }
+
+    /// Default label for a rule of this type.
+    var defaultRuleName: String {
+        switch self {
+        case .urgentLow: "Urgent Low"
+        case .low: "Low Glucose"
+        case .high: "High Glucose"
+        case .urgentHigh: "Urgent High"
+        case .predictedLow: "Low Glucose Soon"
+        case .noData: "No Data"
+        case .connectionLost: "Connection Lost"
+        }
+    }
 }
 
 enum TtReason: String {

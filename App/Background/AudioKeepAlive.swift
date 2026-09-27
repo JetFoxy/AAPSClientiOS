@@ -25,7 +25,9 @@ final class AudioKeepAlive {
     private var tickTimer: Timer?
     private var watchdogTimer: Timer?
     private var observers: [NSObjectProtocol] = []
-    private var isBackgroundKeepAliveActive = false
+    /// Read by `AppStore` to decide whether a widget reload is charged against WidgetKit's daily
+    /// budget: an active audio session is one of the two documented exemptions.
+    private(set) var isBackgroundKeepAliveActive = false
     private let log = Logger(subsystem: "com.nightaps.aapsclientios", category: "KeepAlive")
 
     let isAudioKeepAliveEnabled: Bool
@@ -92,10 +94,17 @@ final class AudioKeepAlive {
     }
 
     private func observeAudioNotifications() {
+        // `queue: .main` is load-bearing, not tidiness. With `queue: nil` the block runs
+        // synchronously on whichever thread posted the notification — for AVAudioSession that is
+        // mediaserverd, not the main thread — so `player.start()` could land *after* the
+        // main-thread `teardown()` that foreground entry performs. Result: silence playing with a
+        // live audio session in the foreground (visible in Control Center, real battery drain)
+        // until the next teardown. It also raced `isBackgroundKeepAliveActive` and the
+        // non-`Sendable` AVAudioPlayer.
         let interruption = notificationCenter.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: nil,
-            queue: nil
+            queue: .main
         ) { [weak self] note in
             guard let self, self.isBackgroundKeepAliveActive else { return }
             let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
@@ -107,7 +116,7 @@ final class AudioKeepAlive {
         let reset = notificationCenter.addObserver(
             forName: AVAudioSession.mediaServicesWereResetNotification,
             object: nil,
-            queue: nil
+            queue: .main
         ) { [weak self] _ in
             guard let self, self.isBackgroundKeepAliveActive else { return }
             self.log.info("media services were reset; rebuilding keep-alive player")
@@ -117,7 +126,7 @@ final class AudioKeepAlive {
         let route = notificationCenter.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: nil,
-            queue: nil
+            queue: .main
         ) { [weak self] _ in
             self?.ensurePlaying()
         }

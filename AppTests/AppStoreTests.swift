@@ -98,6 +98,45 @@ final class AppStoreTests: XCTestCase {
         ))
     }
 
+    func test_widgetReload_isRationedAgainstWidgetKitsDailyBudget() {
+        let now = Date(timeIntervalSince1970: 100_000)
+
+        // The ordinary case: a new reading five minutes after the last reload. The provider's own
+        // scheduled timeline covers it, so an app-side reload would only spend budget.
+        XCTAssertFalse(AppStore.shouldReloadWidget(
+            force: false, wasStale: false, lastReloadAt: now.addingTimeInterval(-300), now: now
+        ))
+
+        // Recovering from a stale widget is worth one — but only once the floor has passed, so a
+        // link that flaps stale/fresh every few minutes cannot spend the whole budget. (A recovery
+        // inside the floor costs the user nothing: the provider's own 5:30 timeline re-reads the
+        // App Group snapshot, so the widget catches up on its own.)
+        XCTAssertFalse(AppStore.shouldReloadWidget(
+            force: false, wasStale: true, lastReloadAt: now.addingTimeInterval(-300), now: now
+        ))
+
+        // A hand-driven change (units, thresholds) always refreshes the widget.
+        XCTAssertTrue(AppStore.shouldReloadWidget(
+            force: true, wasStale: false, lastReloadAt: now, now: now
+        ))
+
+        // First reload of a fresh process is free.
+        XCTAssertTrue(AppStore.shouldReloadWidget(
+            force: false, wasStale: true, lastReloadAt: nil, now: now
+        ))
+
+        // A flapping link cannot spend more than one reload per floor, however often it flaps.
+        XCTAssertFalse(AppStore.shouldReloadWidget(
+            force: false, wasStale: true, lastReloadAt: now.addingTimeInterval(-60), now: now
+        ))
+        XCTAssertTrue(AppStore.shouldReloadWidget(
+            force: false,
+            wasStale: true,
+            lastReloadAt: now.addingTimeInterval(-AppStore.widgetReloadFloor - 1),
+            now: now
+        ))
+    }
+
     func test_refreshFillsStore() async throws {
         let mockClient = FixtureNightscoutClient()
         let engine = makeAlarmEngine()
@@ -151,31 +190,71 @@ final class AppStoreTests: XCTestCase {
         // No `await`: `evaluate` is synchronous and both `store` and its engine are already
         // main-actor-isolated here, so awaiting it is a "no async operations occur" warning — and a
         // hard error the day the test target builds with -warnings-as-errors.
-        let result = store.alarmEngine.evaluate(
+        let result = store.alarmEngine.isNoData(
             latest: store.readings.first,
             lastUpdate: store.lastRefresh,
             now: Date(),
-            thresholds: store.thresholds
+            staleMinutes: store.thresholds.staleMinutes
         )
-        XCTAssertEqual(result, .noData)
+        XCTAssertTrue(result)
     }
 
-    func test_activeAlarmsPopulatedOnThresholdBreach_andSnoozeClearsThem() async throws {
+    /// A glucose alarm is a RULE now, not a threshold: the store's list decides, the banner shows its
+    /// name, and the snooze is stored on the rule so it survives the process being reaped.
+    func test_activeRuleFiresOnBreach_andSnoozeClearsIt() async throws {
         let mockClient = FreshEntriesFixtureClient()
-        let engine = makeAlarmEngine()
-        let store = AppStore(client: mockClient, alarmEngine: engine)
-        // Fixture entries are 120 mg/dl; set `high` below that so the refresh trips it.
-        store.thresholds = AlarmThresholds(urgentLow: 55, low: 70, high: 100, urgentHigh: 250, staleMinutes: 15)
+        let notifier = MockNotifier()
+        let engine = makeAlarmEngine(notifier: notifier)
+        let store = AppStore(
+            client: mockClient,
+            alarmEngine: engine,
+            notifier: notifier,
+            defaults: makeAlarmDefaults()
+        )
+        // Fixture entries are 120 mg/dl; set the rule's limit below that so the refresh trips it.
+        let rule = AlarmRule(type: .high, thresholdMgdl: 100)
+        store.updateAlarmRules([rule])
 
         try await store.refresh()
 
-        XCTAssertEqual(store.activeAlarms, [.high])
+        XCTAssertEqual(store.activeRuleIDs, [rule.id])
+        XCTAssertEqual(notifier.posted.last?.identifier, rule.identifier)
 
-        store.snoozeAlarms(store.activeAlarms, minutes: 30)
+        store.snoozeRules(ids: [rule.id], minutes: 30)
 
-        XCTAssertTrue(store.activeAlarms.isEmpty)
-        XCTAssertTrue(engine.isSnoozed(.high, now: Date()))
-        XCTAssertFalse(engine.isSnoozed(.high, now: Date().addingTimeInterval(31 * 60)))
+        XCTAssertTrue(store.activeRuleIDs.isEmpty)
+        let snoozed = store.alarmRules.first { $0.id == rule.id }
+        XCTAssertTrue(snoozed?.isSnoozed(at: Date()) == true)
+        XCTAssertEqual(
+            notifier.removed,
+            [rule.identifier],
+            "snoozing takes the delivered notification back instead of leaving it in the shade"
+        )
+    }
+
+    /// The regression the rules exist to fix: an alarm that stopped being true used to stay on screen
+    /// forever, because every evaluation re-posted and nothing ever retracted.
+    func test_recoveredRuleIsRetracted() async throws {
+        let client = FreshEntriesFixtureClient()
+        let notifier = MockNotifier()
+        let store = AppStore(
+            client: client,
+            alarmEngine: makeAlarmEngine(notifier: notifier),
+            notifier: notifier,
+            defaults: makeAlarmDefaults()
+        )
+        let rule = AlarmRule(type: .high, thresholdMgdl: 100)
+        store.updateAlarmRules([rule])
+
+        try await store.refresh()
+        XCTAssertEqual(store.activeRuleIDs, [rule.id])
+
+        // Glucose recovers far enough to clear the 100 limit by the margin, and we re-evaluate.
+        store.readings = [GlucoseReading(date: Date(), mgdl: 80, trend: .flat)]
+        store.evaluateAlarms()
+
+        XCTAssertTrue(store.activeRuleIDs.isEmpty)
+        XCTAssertEqual(notifier.removed, [rule.identifier])
     }
 
     func test_connectionLostTracksActiveAlarms_andRespectsSnooze() async throws {
@@ -354,7 +433,15 @@ final class AppStoreTests: XCTestCase {
             )
         ]
         let notifier = MockNotifier()
-        let store = AppStore(client: mockClient, alarmEngine: makeAlarmEngine(), notifier: notifier)
+        let store = AppStore(
+            client: mockClient,
+            alarmEngine: makeAlarmEngine(),
+            notifier: notifier,
+            // Isolated: the alarm rules are migrated from the thresholds in this container, and the
+            // test only cares about the announcement. Without this a persisted `threshold.high` from
+            // an earlier run turns into a real "High" notification in the middle of the assertion.
+            defaults: makeAlarmDefaults()
+        )
 
         try await store.refresh()
 
@@ -373,7 +460,15 @@ final class AppStoreTests: XCTestCase {
             )
         ]
         let notifier = MockNotifier()
-        let store = AppStore(client: mockClient, alarmEngine: makeAlarmEngine(), notifier: notifier)
+        let store = AppStore(
+            client: mockClient,
+            alarmEngine: makeAlarmEngine(),
+            notifier: notifier,
+            // Isolated alarm rules: this container's `threshold.*` are migrated into a real rule on
+            // first load, and a persisted limit from an earlier run would post a second notification
+            // into a counter that is supposed to be about announcements only.
+            defaults: makeAlarmDefaults()
+        )
 
         try await store.refresh()
         try await store.refresh()
@@ -396,14 +491,24 @@ final class AppStoreTests: XCTestCase {
         let firstClient = FixtureNightscoutClient()
         firstClient.treatmentsOverride = [announcement]
         let firstNotifier = MockNotifier()
-        try await AppStore(client: firstClient, alarmEngine: makeAlarmEngine(), notifier: firstNotifier).refresh()
+        try await AppStore(
+            client: firstClient,
+            alarmEngine: makeAlarmEngine(),
+            notifier: firstNotifier,
+            defaults: makeAlarmDefaults()
+        ).refresh()
         XCTAssertEqual(firstNotifier.posted.count, 1)
 
         // Relaunch.
         let secondClient = FixtureNightscoutClient()
         secondClient.treatmentsOverride = [announcement]
         let secondNotifier = MockNotifier()
-        try await AppStore(client: secondClient, alarmEngine: makeAlarmEngine(), notifier: secondNotifier).refresh()
+        try await AppStore(
+            client: secondClient,
+            alarmEngine: makeAlarmEngine(),
+            notifier: secondNotifier,
+            defaults: makeAlarmDefaults()
+        ).refresh()
 
         XCTAssertTrue(
             secondNotifier.posted.isEmpty,
@@ -438,7 +543,9 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(store.consumableThresholds, .defaults)
     }
 
-    func test_refreshSchedulesPredictedLowAlarm() async throws {
+    /// The prediction alarm is a rule now, judged on the master's own trough rather than on a fixed
+    /// `thresholds.low` the user cannot move.
+    func test_refreshSchedulesPredictedLowRule() async throws {
         let mockClient = FixtureNightscoutClient()
         mockClient.loopStatusOverride = LoopStatus(
             iob: 1.0, cob: 5, eventualBgMgdl: 90, tempBasalRate: 0.5,
@@ -448,11 +555,19 @@ final class AppStoreTests: XCTestCase {
             reason: LoopReason(isfMgdl: nil, cr: nil, targetMgdl: nil, tdd: nil, deviation: nil, bgi: nil, minPredBg: 55, iobPredBg: nil, cobPredBg: nil)
         )
         let notifier = MockNotifier()
-        let store = AppStore(client: mockClient, alarmEngine: makeAlarmEngine(notifier: notifier))
+        let rule = AlarmRule(type: .predictedLow, thresholdMgdl: 70)
+        let store = AppStore(
+            client: mockClient,
+            alarmEngine: makeAlarmEngine(notifier: notifier),
+            notifier: notifier,
+            defaults: makeAlarmDefaults()
+        )
+        store.updateAlarmRules([rule])
 
         try await store.refresh()
 
-        XCTAssertTrue(notifier.posted.map(\.identifier).contains("alarm.predictedLow"))
+        XCTAssertTrue(notifier.posted.map(\.identifier).contains(rule.identifier))
+        XCTAssertEqual(store.activeRuleIDs, [rule.id])
     }
 
     func test_refreshDoesNotScheduleWhenPredictionAboveThreshold() async throws {
@@ -579,14 +694,14 @@ final class AppStoreTests: XCTestCase {
         try await store.refresh()
         store.readings = [GlucoseReading(date: Date().addingTimeInterval(-40 * 60), mgdl: 45, trend: .flat)]
 
-        let result = store.alarmEngine.evaluate(
-            latest: store.readings.first,
-            lastUpdate: store.lastRefresh,
-            now: Date(),
-            thresholds: store.thresholds
+        XCTAssertTrue(
+            store.alarmEngine.isNoData(
+                latest: store.readings.first,
+                lastUpdate: store.lastRefresh,
+                now: Date(),
+                staleMinutes: store.thresholds.staleMinutes
+            )
         )
-
-        XCTAssertEqual(result, .noData)
     }
 
     /// Unreachable before the call-site fix: `evaluateAlarms` guarded on `if let readings.first`,
@@ -810,6 +925,55 @@ final class AppStoreTests: XCTestCase {
         XCTAssertEqual(store.readings.count, 1)
     }
 
+    /// WidgetKit does not charge reloads while the app is foreground or holds an active audio
+    /// session — which is exactly the audio keep-alive's steady state. Rationing there only makes
+    /// the widget lag behind for nothing.
+    func test_widgetReloadIsFreeWhileTheAppIsBudgetExempt() {
+        let now = Date()
+        XCTAssertTrue(AppStore.shouldReloadWidget(
+            force: false,
+            wasStale: false,
+            budgetExempt: true,
+            lastReloadAt: now.addingTimeInterval(-60),
+            now: now
+        ))
+        // Without the exemption the old rationing still applies.
+        XCTAssertFalse(AppStore.shouldReloadWidget(
+            force: false,
+            wasStale: false,
+            budgetExempt: false,
+            lastReloadAt: now.addingTimeInterval(-60),
+            now: now
+        ))
+    }
+
+    /// The ladder is re-armed on a new reading, and ALSO — rate-limited — once every rung is in the
+    /// past. That exhausted state is when `pendingRungs` arms its floor rung, which only helps if
+    /// something keeps pushing it forward while the process lives.
+    func test_deadManRearmsOnIdleOnlyOnceTheLadderIsExhausted() {
+        let now = Date()
+        let fresh = now.addingTimeInterval(-10 * 60)
+        let dead = now.addingTimeInterval(-3 * 3600)
+
+        // New reading: always.
+        XCTAssertTrue(AppStore.shouldRearmDeadMan(readingChanged: true, reference: fresh, lastArmAt: now, now: now))
+        // Same reading, ladder still pending: never — the armed rungs are already correct.
+        XCTAssertFalse(AppStore.shouldRearmDeadMan(readingChanged: false, reference: fresh, lastArmAt: nil, now: now))
+        // Same reading, ladder exhausted, never armed in this process: yes.
+        XCTAssertTrue(AppStore.shouldRearmDeadMan(readingChanged: false, reference: dead, lastArmAt: nil, now: now))
+        // Exhausted but armed a minute ago: rate-limited.
+        XCTAssertFalse(AppStore.shouldRearmDeadMan(
+            readingChanged: false, reference: dead, lastArmAt: now.addingTimeInterval(-60), now: now
+        ))
+        // Exhausted and the interval passed: yes.
+        XCTAssertTrue(AppStore.shouldRearmDeadMan(
+            readingChanged: false,
+            reference: dead,
+            lastArmAt: now.addingTimeInterval(-AppStore.deadManIdleRearmInterval - 1),
+            now: now
+        ))
+    }
+
     // MARK: - Dead-man's switch
 
     func test_successfulSnapshotRearmsTheLadder() async throws {
@@ -906,19 +1070,28 @@ final class AppStoreTests: XCTestCase {
     /// socket events, so a real 52 mg/dL posted `alarm.urgentLow` five times in one second — and a
     /// post-reconnect backfill posts dozens. An alarm indistinguishable from a malfunction at the
     /// moment it matters is a safety failure.
-    func test_anUnchangedActiveAlarmPostsOnceNotOncePerEvaluation() async throws {
+    /// The re-post throttle is no longer what protects a user from five notifications for one low.
+    /// The rule diff is: a rule that is already in the firing set posts nothing, and the throttled
+    /// `scheduleThrottled` path is now reserved for the system alarms.
+    func test_anUnchangedActiveRulePostsOnceNotOncePerEvaluation() async throws {
         let notifier = MockNotifier()
         let client = FreshEntriesFixtureClient()
-        let store = AppStore(client: client, alarmEngine: makeAlarmEngine(notifier: notifier))
-        store.thresholds = AlarmThresholds(urgentLow: 55, low: 70, high: 100, urgentHigh: 250, staleMinutes: 15)
+        let rule = AlarmRule(type: .high, thresholdMgdl: 100)
+        let store = AppStore(
+            client: client,
+            alarmEngine: makeAlarmEngine(notifier: notifier),
+            notifier: notifier,
+            defaults: makeAlarmDefaults()
+        )
+        store.updateAlarmRules([rule])
 
         try await store.refresh()
         try await store.refresh()
         try await store.refresh()
 
-        XCTAssertEqual(store.activeAlarms, [.high], "the condition is still active on every pass")
+        XCTAssertEqual(store.activeRuleIDs, [rule.id], "the condition is still active on every pass")
         XCTAssertEqual(
-            notifier.posted.filter { $0.identifier == "alarm.high" }.count,
+            notifier.posted.filter { $0.identifier == rule.identifier }.count,
             1,
             "posted: \(notifier.posted.map(\.identifier))"
         )
@@ -929,46 +1102,62 @@ final class AppStoreTests: XCTestCase {
     func test_anAlarmThatClearsAndReturnsAlertsAgainImmediately() async throws {
         let notifier = MockNotifier()
         let client = FreshEntriesFixtureClient()
-        let store = AppStore(client: client, alarmEngine: makeAlarmEngine(notifier: notifier))
-        store.thresholds = AlarmThresholds(urgentLow: 55, low: 70, high: 100, urgentHigh: 250, staleMinutes: 15)
+        let rule = AlarmRule(type: .high, thresholdMgdl: 100)
+        let store = AppStore(
+            client: client,
+            alarmEngine: makeAlarmEngine(notifier: notifier),
+            notifier: notifier,
+            defaults: makeAlarmDefaults()
+        )
+        store.updateAlarmRules([rule])
 
         try await store.refresh()
-        XCTAssertEqual(notifier.posted.filter { $0.identifier == "alarm.high" }.count, 1)
+        XCTAssertEqual(notifier.posted.filter { $0.identifier == rule.identifier }.count, 1)
 
-        // Back in range: the alarm clears, which forgets its post time.
-        store.thresholds = AlarmThresholds(urgentLow: 55, low: 70, high: 180, urgentHigh: 250, staleMinutes: 15)
+        // Back in range with enough margin to count as a recovery: the rule is retracted, and the
+        // notification is taken back with it.
+        store.updateAlarmRules([AlarmRule(id: rule.id, type: .high, thresholdMgdl: 300)])
         try await store.refresh()
-        XCTAssertTrue(store.activeAlarms.isEmpty)
+        XCTAssertTrue(store.activeRuleIDs.isEmpty)
+        XCTAssertTrue(notifier.removed.contains(rule.identifier))
 
-        // And back out again, well inside `alarmRepostInterval`.
-        store.thresholds = AlarmThresholds(urgentLow: 55, low: 70, high: 100, urgentHigh: 250, staleMinutes: 15)
+        // And out again — immediately, with no five-minute silence in the way.
+        store.updateAlarmRules([rule])
         try await store.refresh()
 
-        XCTAssertEqual(store.activeAlarms, [.high])
-        XCTAssertEqual(notifier.posted.filter { $0.identifier == "alarm.high" }.count, 2)
+        XCTAssertEqual(store.activeRuleIDs, [rule.id])
+        XCTAssertEqual(notifier.posted.filter { $0.identifier == rule.identifier }.count, 2)
     }
 
     /// Snoozing clears the post time, so the first evaluation after the snooze expires may alert
     /// straight away rather than serving out `alarmRepostInterval` on top of the snooze.
+    /// `alarmRepostInterval` still governs the system alarms, so the "no extra five minutes after a
+    /// snooze expires" guarantee is now pinned on `.noData` — the one system alarm a stale reading
+    /// can force.
     func test_snoozeClearsThePostTimeSoTheAlarmIsNotDoubleThrottled() async throws {
         let notifier = MockNotifier()
         let client = FreshEntriesFixtureClient()
         let engine = makeAlarmEngine(notifier: notifier)
-        let store = AppStore(client: client, alarmEngine: engine)
-        store.thresholds = AlarmThresholds(urgentLow: 55, low: 70, high: 100, urgentHigh: 250, staleMinutes: 15)
+        let store = AppStore(
+            client: client,
+            alarmEngine: engine,
+            notifier: notifier,
+            defaults: makeAlarmDefaults()
+        )
+        store.thresholds = AlarmThresholds(urgentLow: 55, low: 70, high: 180, urgentHigh: 250, staleMinutes: 0)
 
         try await store.refresh()
-        XCTAssertEqual(notifier.posted.filter { $0.identifier == "alarm.high" }.count, 1)
+        XCTAssertEqual(notifier.posted.filter { $0.identifier == "alarm.noData" }.count, 1)
 
-        store.snoozeAlarms([.high], minutes: 30)
+        store.snoozeAlarms([.noData], minutes: 30)
         // Un-snooze by hand: the engine's table is what suppresses the alarm, and the store's
         // throttle entry must already be gone.
-        engine.snooze(.high, until: Date().addingTimeInterval(-1))
+        engine.snooze(.noData, until: Date().addingTimeInterval(-1))
 
         try await store.refresh()
 
         XCTAssertEqual(
-            notifier.posted.filter { $0.identifier == "alarm.high" }.count,
+            notifier.posted.filter { $0.identifier == "alarm.noData" }.count,
             2,
             "an expired snooze must not be followed by five more silent minutes"
         )

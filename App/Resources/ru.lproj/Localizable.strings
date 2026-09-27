@@ -319,3 +319,43 @@
 /* Уведомление о необходимости углеводов */
 "status.carbs_required_title" = "Нужны углеводы";
 "status.carbs_required" = "Нужно %1$d г углеводов в течение %2$d мин";
+
+/* Экран графиков */
+"tab.graphs" = "Графики";
+"graphs.title" = "Графики";
+"graphs.range" = "Период";
+"graphs.coverage" = "Данные есть только с %@";
+"graphs.glucose" = "Глюкоза";
+"graph.noData" = "Мастер не прислал данные для этого графика";
+"graph.iob" = "Активный инсулин (IOB)";
+"graph.absIob" = "Модуль IOB";
+"graph.cob" = "Активные углеводы (COB)";
+"graph.bgi" = "Влияние на глюкозу (BGI)";
+"graph.deviation" = "Отклонение (DEV)";
+"graph.basalIob" = "Базальный IOB";
+"graph.activityIob" = "IOB активности";
+"graph.sensitivity" = "Коэффициент чувствительности";
+"graph.dynamicISF" = "Динамический ISF";
+"graph.basalRate" = "Базальная скорость";
+"graph.insulin" = "Инсулин";
+"graph.carbs" = "Углеводы";
+
+/* Правила тревог */
+"alarm.schedule.always" = "Днём и ночью";
+"alarm.schedule.day" = "Только днём";
+"alarm.schedule.night" = "Только ночью";
+"alarm.rule_body" = "Глюкоза %1$d, порог %2$d";
+"alarm.rules_title" = "Тревоги";
+"alarm.rules_caption" = "Каждое правило независимо: два правила «Низкая» с разными порогами могут работать одновременно, а выздоровевшая тревога убирает своё уведомление сама.";
+"alarm.rules_schedule" = "Ночные часы";
+"alarm.rules_day_start" = "День начинается";
+"alarm.rules_night_start" = "Ночь начинается";
+"alarm.rules_no_data_note" = "«Нет данных» и «Нет связи» не настраиваются — они говорят о связи приложения, а не о глюкозе.";
+"alarm.rules_add" = "Добавить тревогу";
+"alarm.rules_delete" = "Удалить";
+"alarm.rules_enabled" = "Включена";
+"alarm.rules_name" = "Название";
+"alarm.rules_threshold" = "Порог";
+"alarm.rules_snoozed" = "Отложена";
+"alarm.new_rule" = "Новая тревога";
+"settings.thresholds_are_display_only" = "Эти пороги рисуют полосы на графике, делят время в диапазоне и красят виджет. Сами тревоги настраиваются в разделе «Тревоги».";

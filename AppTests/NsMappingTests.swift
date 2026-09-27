@@ -143,6 +143,89 @@ final class NsMappingTests: XCTestCase {
         XCTAssertTrue(entries[0].date > entries[4].date)
     }
 
+    // MARK: - Graph series (the numbers AAPS only publishes inside `reason`)
+
+    func test_reasonNumbers_readsBothOrefAndV4Spellings() {
+        let oref = NsMapping.reasonNumbers("COB: 24, Dev: 5, BGI: -2.1, ISF: 49, CR: 6, Target: 100, minPredBG 105, IOB 1.85")
+        XCTAssertEqual(oref["BGI"], -2.1)
+        XCTAssertEqual(oref["DEV"], 5)
+        XCTAssertEqual(oref["ISF"], 49)
+        XCTAssertEqual(oref["TARGET"], 100)
+        XCTAssertEqual(oref["MINPREDBG"], 105)
+        XCTAssertEqual(oref["CR"], 6)
+
+        // v4's SMB writes the same sentence without colons.
+        let v4 = NsMapping.reasonNumbers("COB 18, Dev 4, ISF 52, Target 100")
+        XCTAssertEqual(v4["COB"], 18)
+        XCTAssertEqual(v4["DEV"], 4)
+        XCTAssertEqual(v4["ISF"], 52)
+        XCTAssertEqual(v4["TARGET"], 100)
+    }
+
+    func test_reasonNumbers_returnsNothingForProseOrMissingInput() {
+        // A mis-parse here would plot invented numbers on a glucose chart, so prose and nil must be
+        // empty rather than approximate.
+        XCTAssertTrue(NsMapping.reasonNumbers("Assuming carbs").isEmpty)
+        XCTAssertTrue(NsMapping.reasonNumbers("UAM").isEmpty)
+        XCTAssertTrue(NsMapping.reasonNumbers(nil).isEmpty)
+        XCTAssertTrue(NsMapping.reasonNumbers("").isEmpty)
+    }
+
+    /// The `reason` sentence is written in the PROFILE's units (oref `convert_bg`), so a value parsed
+    /// from it must never land in a field the UI formats as mg/dl — otherwise an mmol user reads ISF
+    /// 2.8 as 0.2. The envelope shape is the real one: `NsMapping` only accepts a `{"result": [...]}`
+    /// object, never a bare array.
+    func test_reasonSentenceNeverFeedsMgdlFields() throws {
+        let json = """
+        {"status": 200, "result": [{"date": 1700000000000, "openaps": {"suggested": {
+            "IOB": 1.2, "COB": 10,
+            "reason": "COB: 10, Dev: -0.7, BGI: -0.1, ISF: 2.8, CR: 10, Target: 5.5, minPredBG 5.2"
+        }}}]}
+        """.data(using: .utf8)!
+
+        let status = try XCTUnwrap(try NsMapping.loopStatus(from: json))
+        let reason = try XCTUnwrap(status.reason)
+        XCTAssertNil(reason.isfMgdl, "sentence ISF is in profile units, not mg/dl")
+        XCTAssertNil(reason.deviation)
+        XCTAssertNil(reason.bgi)
+
+        let entry = try XCTUnwrap(try NsMapping.deviceStatusHistory(from: json).first)
+        XCTAssertNil(entry.targetMgdl, "sentence Target is in profile units, not mg/dl")
+        // Graph fields keep the sentence value in profile units; GraphSeries converts them there.
+        XCTAssertEqual(try XCTUnwrap(entry.deviation), -0.7, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(entry.bgi), -0.1, accuracy: 0.0001)
+    }
+
+    func test_deviceStatusHistoryMapsGraphSeries() throws {
+        // oref-shaped payload: the `reason` sentence is the ONLY place BGI and DEV exist, and the
+        // `openaps.iob` block carries the basal/activity split.
+        let oref = try NsMapping.deviceStatusHistory(from: loadFixture("devicestatus"))
+        let ref = try XCTUnwrap(oref.first)
+        XCTAssertEqual(try XCTUnwrap(ref.bgi), -2.1, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(ref.deviation), 5, accuracy: 0.001)
+        // nil, not 100: the oref-shaped fixture publishes NO numeric `targetBG`, only the sentence's
+        // `Target: 100` — and the sentence is in the profile's units, so reading the target out of it
+        // would put a mmol user's 5.5 into a field the UI formats as mg/dl. The v4 block below has the
+        // real numeric key and is asserted there.
+        XCTAssertNil(ref.targetMgdl)
+        XCTAssertEqual(try XCTUnwrap(ref.basalIob), -0.24, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(ref.activityIob), 0.012, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(ref.enactedBasalRate), 0.6, accuracy: 0.001)
+
+        // v4: same sentence without colons, and `sensitivityRatio`/`variable_sens` live on
+        // `suggested` while `rate` lives on `enacted`.
+        let v4 = try NsMapping.deviceStatusHistory(from: loadFixture("devicestatus_v4"))
+        let entry = try XCTUnwrap(v4.first)
+        XCTAssertEqual(try XCTUnwrap(entry.variableSens), 52, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(entry.sensitivityRatio), 1.05, accuracy: 0.001)
+        XCTAssertEqual(entry.bgi, nil, "v4's sentence publishes Dev only — BGI must stay nil, not 4")
+        XCTAssertEqual(try XCTUnwrap(entry.deviation), 4, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(entry.targetMgdl), 100, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(entry.basalIob), -0.18, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(entry.activityIob), 0.021, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(entry.enactedBasalRate), 0.85, accuracy: 0.001)
+    }
+
     func test_mapsTempBasalAbsoluteAndPercent() throws {
         let data = try loadFixture("treatments_tempbasal")
         let treatments = try NsMapping.treatments(from: data)

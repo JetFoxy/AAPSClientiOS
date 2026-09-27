@@ -178,6 +178,11 @@ class FixtureNightscoutClient: NightscoutClient {
         return try NsMapping.glucose(from: data)
     }
 
+    /// Declared here — rather than left to the protocol's default of
+    /// `fetchTreatments(since: nil)`, a full unpaged sweep — so a test that counts treatments
+    /// requests counts only the requests it means to count, and so subclasses can replace it.
+    func fetchCareEvents() async throws -> [Treatment] { [] }
+
     func fetchDeviceStatusHistory(since: Date) async throws -> [DeviceStatusEntry] {
         if let error = shouldThrow { throw error }
         let data = try loadFixture("devicestatus_history")

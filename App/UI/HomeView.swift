@@ -24,9 +24,19 @@ struct HomeView: View {
     @State private var showEventSheet = false
     @State private var showLoopMenu = false
     @State private var showCarbsConfirm = false
-    @State private var showIOB = false
-    @State private var showCOB = false
-    @State private var showSens = false
+    /// Secondary graphs stacked under the glucose curve. `IOB` and `COB` on by default: those two are
+    /// what a follower actually watches, and every panel is one tap away from being switched off.
+    /// Persisted under its own key: Home offers a different chip set and default than the Graphs screen.
+    @AppStorage("home.subCharts") private var subChartsRaw = ""
+    private static let defaultSubCharts: [GraphSeries] = [.iob, .cob]
+
+    /// `@AppStorage` has a `nonmutating` setter, so a binding built from a computed property works.
+    private var subCharts: Binding<[GraphSeries]> {
+        Binding(
+            get: { GraphSelectionCodec.decode(subChartsRaw, default: Self.defaultSubCharts) },
+            set: { subChartsRaw = GraphSelectionCodec.encode($0) }
+        )
+    }
     @State private var eventType = "Site Change"
     @State private var eventNotes = ""
     @State private var eventGlucose = ""
@@ -54,7 +64,7 @@ struct HomeView: View {
                 if let err = refreshError {
                     Text(err).font(.caption2).foregroundColor(.red).padding(6).background(Color.red.opacity(0.1)).cornerRadius(6)
                 }
-                GlucoseChartView(store: store, selectedHours: $selectedHours, showIOB: $showIOB, showCOB: $showCOB, showSens: $showSens, tappedTreatment: $tappedTreatment)
+                GlucoseChartView(store: store, selectedHours: $selectedHours, subCharts: subCharts, tappedTreatment: $tappedTreatment)
                 actionBar
                 if let msg = statusMessage {
                     Text(msg).foregroundColor(statusIsError ? .red : .green).font(.caption)

@@ -98,6 +98,25 @@ func actualBasalSegments(
     return mergeAdjacent(result)
 }
 
+/// The delivered-basal timeline for a window, straight from the store's profile and treatments.
+///
+/// One definition on purpose: the glucose chart's icicle band and the basal-rate graph panel must
+/// agree exactly, and two private copies of this computation is how they would drift.
+func actualBasalSegments(
+    profile: NsProfile?,
+    tempBasals: [Treatment],
+    windowStart: Date,
+    windowEnd: Date
+) -> [ActualBasalSegment] {
+    guard let basal = profile?.basal else { return [] }
+    return actualBasalSegments(
+        scheduled: basalSegments(basal: basal, windowStart: windowStart, windowEnd: windowEnd),
+        tempBasal: tempBasals,
+        windowStart: windowStart,
+        windowEnd: windowEnd
+    )
+}
+
 /// Coalesces consecutive segments with the same (rate, isTemp) to avoid seams in the chart.
 private func mergeAdjacent(_ segs: [ActualBasalSegment]) -> [ActualBasalSegment] {
     var out: [ActualBasalSegment] = []

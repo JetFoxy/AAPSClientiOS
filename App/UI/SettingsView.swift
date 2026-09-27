@@ -120,6 +120,19 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
             }
 
+            Section {
+                NavigationLink {
+                    AlarmRulesView(store: store)
+                } label: {
+                    Label("alarm.rules_title", systemImage: "bell.badge")
+                }
+            } footer: {
+                // The five fields below now draw the chart bands, classify the widget and split TIR —
+                // they are no longer what decides an alarm. Saying so is the difference between one
+                // honest place to configure an alarm and two.
+                Text(String(localized: "settings.thresholds_are_display_only"))
+            }
+
             Section("settings.alarm_thresholds") {
                 HStack {
                     TextField("settings.urgent_low", text: $urgentLow).keyboardType(.decimalPad)

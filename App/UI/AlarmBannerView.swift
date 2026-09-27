@@ -8,7 +8,7 @@ struct AlarmBannerView: View {
     @State private var snoozeMinutes: Double = 30
 
     var body: some View {
-        if !store.activeAlarms.isEmpty {
+        if !labels.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "bell.badge.fill")
@@ -26,7 +26,9 @@ struct AlarmBannerView: View {
                         .frame(minWidth: 44, alignment: .leading)
                     Slider(value: $snoozeMinutes, in: 15...120, step: 15)
                     Button(String(localized: "alarm.snooze_action")) {
-                        store.snoozeAlarms(store.activeAlarms, minutes: Int(snoozeMinutes))
+                        // One button for both kinds: the user should not have to know whether the
+                        // alarm came from a rule or from the app's own link.
+                        store.snoozeAllActiveAlarms(minutes: Int(snoozeMinutes))
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
@@ -39,7 +41,9 @@ struct AlarmBannerView: View {
         }
     }
 
+    private var labels: [String] { store.activeAlarmLabels }
+
     private var titlesText: String {
-        store.activeAlarms.map(\.title).joined(separator: " · ")
+        labels.joined(separator: " · ")
     }
 }

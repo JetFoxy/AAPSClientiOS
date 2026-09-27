@@ -25,7 +25,14 @@ enum RefreshScope {
     @Published var profile: NsProfile?
     @Published var profileStore: NsProfileStore? = nil
     @Published var connectionLost = false
+    /// System alarms currently firing (`.noData`, `.connectionLost`). Glucose alarms live in
+    /// `activeRuleIDs` — the two lists are kept apart so "the phone stopped following" stays
+    /// distinguishable from "the glucose is low".
     @Published private(set) var activeAlarms: [AlarmType] = []
+    /// The user's configurable glucose alarm rules. Persisted, and seeded from `thresholds` on first
+    /// launch so nobody loses the limits they had already configured.
+    @Published var alarmRules: [AlarmRule]
+    @Published private(set) var activeRuleIDs: [UUID] = []
     @Published var thresholds: AlarmThresholds
     @Published var consumableThresholds: ConsumableThresholds
     @Published var displayUnits: GlucoseUnits = .mgdl
@@ -78,6 +85,7 @@ enum RefreshScope {
     /// nothing on this path may raise an alarm or an error banner.
     let realtime: NightscoutRealtimeService
     private let notifier: Notifier
+    private let defaults: UserDefaults
     private let deadManSwitch: DeadManSwitching
     private var cancellables = Set<AnyCancellable>()
     private var _client: NightscoutClient
@@ -132,6 +140,13 @@ enum RefreshScope {
     private let sharedStore: SharedStore
     private let glucoseNotificationPublisher: GlucoseNotificationPublishing
     private var lastPushedReadingDate: Date?
+    private var lastWidgetReloadAt: Date?
+    private var lastDeadManArmAt: Date?
+    private var refreshInFlight = false
+
+    /// Whether an app-initiated widget reload is free right now (foreground, or the audio keep-alive
+    /// holds an active session). Injected by `AAPSClientApp`; tests and the widget-less default say no.
+    var isWidgetReloadBudgetExempt: () -> Bool = { false }
     private var lastNotifiedReadingDate: Date?
     private var lastLiveActivityReadingDate: Date?
     private var lastLiveActivityPushAt: Date?
@@ -214,6 +229,55 @@ enum RefreshScope {
         return now.timeIntervalSince(lastPushAt) >= liveActivityPushInterval
     }
 
+    static let widgetKind = "GlucoseWidget"
+
+    /// Floor between two app-initiated widget reloads while the reload would be charged.
+    ///
+    /// WidgetKit grants a few dozen reloads a day — scheduled `.after(...)` timelines included, they
+    /// are NOT free — and once that budget is gone it stops calling the provider, freezing the widget
+    /// for the rest of the day. But reloads are *not charged* while the containing app is in the
+    /// foreground or holds an active audio or navigation session (Apple, "Keeping a widget up to
+    /// date"), and holding the audio session is this app's steady background state, so see
+    /// `isWidgetReloadBudgetExempt`. Outside that state, an app-side reload is only worth spending
+    /// when it carries information nothing else has: the user changed something by hand, or the widget
+    /// was showing stale data and now isn't.
+    static let widgetReloadFloor: TimeInterval = 60 * 60
+
+    static func shouldReloadWidget(
+        force: Bool,
+        wasStale: Bool,
+        budgetExempt: Bool = false,
+        lastReloadAt: Date?,
+        now: Date
+    ) -> Bool {
+        if force || budgetExempt { return true }
+        guard wasStale else { return false }
+        guard let lastReloadAt else { return true }
+        return now.timeIntervalSince(lastReloadAt) >= widgetReloadFloor
+    }
+
+    /// How often an exhausted dead-man ladder is pushed forward while the reading stays frozen.
+    /// Shorter than `DeadManSwitch.floorInterval`, so the floor rung never fires under a live process.
+    static let deadManIdleRearmInterval: TimeInterval = 5 * 60
+
+    /// Re-arm on every new reading. Without one, re-arm only once every rung is in the past — the
+    /// state in which `DeadManSwitch.pendingRungs` arms its floor rung — and at most every
+    /// `deadManIdleRearmInterval`. Re-arming on every socket document instead cost six
+    /// notification-daemon round trips per document for an identical ladder.
+    static func shouldRearmDeadMan(
+        readingChanged: Bool,
+        reference: Date,
+        lastArmAt: Date?,
+        now: Date
+    ) -> Bool {
+        if readingChanged { return true }
+        let lastRungAfter = TimeInterval(DeadManSwitch.rungs.map(\.afterMinutes).max() ?? 60) * 60
+        guard now.timeIntervalSince(reference) > lastRungAfter else { return false }
+        guard let lastArmAt else { return true }
+        return now.timeIntervalSince(lastArmAt) >= deadManIdleRearmInterval
+    }
+
+
     var ttPresets: [TtReason: TtPreset] {
         get { Self.loadTtPresets() }
         set { Self.saveTtPresets(newValue) }
@@ -293,7 +357,12 @@ enum RefreshScope {
         glucoseNotificationPublisher: GlucoseNotificationPublishing = DummyGlucoseNotificationPublisher(),
         notifier: Notifier = UNNotifier(),
         deadManSwitch: DeadManSwitching = DummyDeadManSwitch(),
-        realtime: NightscoutRealtimeService? = nil
+        realtime: NightscoutRealtimeService? = nil,
+        /// Injectable so a test can wipe the alarm list between cases. The rules live in
+        /// `UserDefaults.standard` in the app, so without this every test that adds a rule leaks it
+        /// into the next one — which is how a stray "High at 100" ended up firing in a test about
+        /// announcement relay.
+        defaults: UserDefaults = .standard
     ) {
         self._client = client
         self.alarmEngine = alarmEngine
@@ -301,9 +370,13 @@ enum RefreshScope {
         self.sharedStore = sharedStore
         self.glucoseNotificationPublisher = glucoseNotificationPublisher
         self.notifier = notifier
+        self.defaults = defaults
         self.deadManSwitch = deadManSwitch
         self.realtime = realtime ?? NightscoutRealtimeService()
-        self.thresholds = Self.loadThresholds()
+        let loadedThresholds = Self.loadThresholds()
+        self.thresholds = loadedThresholds
+        self.alarmRules = Self.loadAlarmRules(in: defaults, migratingFrom: loadedThresholds)
+        self.alarmSchedule = Self.loadAlarmSchedule(in: defaults)
         self.consumableThresholds = Self.loadConsumableThresholds()
         self.displayUnits = Self.loadDisplayUnits()
         self.keepAliveMode = Self.loadKeepAliveMode()
@@ -382,7 +455,9 @@ enum RefreshScope {
         // If a user-visible off switch is ever wanted, give it its own preference and call
         // `disarm()` from there — never from the audio setting.
         if let latest = readings.first {
-            deadManSwitch.rearm(reference: latest.date)
+            let armedAt = Date()
+            lastDeadManArmAt = armedAt
+            deadManSwitch.rearm(reference: latest.date, now: armedAt)
         }
     }
 
@@ -394,6 +469,117 @@ enum RefreshScope {
     private static func loadDisplayUnits() -> GlucoseUnits {
         let raw = UserDefaults.standard.string(forKey: "display.glucoseUnits") ?? ""
         return GlucoseUnits(rawValue: raw) ?? .mgdl
+    }
+
+    // MARK: - Alarm rules
+
+    private static let alarmRulesDefaultsKey = "alarms.rules.v1"
+    private static let alarmScheduleDefaultsKey = "alarms.schedule.v1"
+
+    /// Day/night boundary shared by every rule. One setting rather than one per rule: a user who keeps
+    /// their phone on the nightstand does not want to answer the same question five times.
+    var alarmSchedule: AlarmSchedule = AlarmSchedule() {
+        didSet { Self.saveAlarmSchedule(alarmSchedule, in: defaults) }
+    }
+
+    /// What fired last pass, so a rule that stops breaching can be RETRACTED.
+    ///
+    /// Before rules, an alarm simply re-posted every `alarmRepostInterval` and the banner never came
+    /// down until the user snoozed it — a "Low Glucose" banner that survived a reading of 120 because
+    /// nothing ever took it away. Trio's coordinator keeps the same set and retracts on recovery.
+    private var firingRuleIDs: Set<UUID> = []
+
+    func updateAlarmRules(_ rules: [AlarmRule]) {
+        alarmRules = rules
+        Self.saveAlarmRules(rules, in: defaults)
+    }
+
+    func setAlarmRule(_ rule: AlarmRule) {
+        updateAlarmRules(alarmRules.map { $0.id == rule.id ? rule : $0 })
+    }
+
+    func addAlarmRule(of type: AlarmType) {
+        updateAlarmRules(alarmRules + [AlarmRule(type: type)])
+    }
+
+    func removeAlarmRules(ids: Set<UUID>) {
+        for id in ids where firingRuleIDs.contains(id) {
+            if let rule = alarmRules.first(where: { $0.id == id }) { notifier.remove(identifier: rule.identifier) }
+        }
+        firingRuleIDs.subtract(ids)
+        activeRuleIDs = activeRuleIDs.filter { !ids.contains($0) }
+        updateAlarmRules(alarmRules.filter { !ids.contains($0.id) })
+    }
+
+    /// Silences the given rules for `minutes`. The snooze is stored on the rule itself, so it survives
+    /// the process being reaped — the same reason the engine persists its own table for system alarms.
+    func snoozeRules(ids: Set<UUID>, minutes: Int) {
+        let until = Date().addingTimeInterval(Double(minutes) * 60)
+        updateAlarmRules(alarmRules.map { rule in
+            guard ids.contains(rule.id) else { return rule }
+            var copy = rule
+            copy.snoozedUntil = until
+            return copy
+        })
+        for id in ids {
+            guard let rule = alarmRules.first(where: { $0.id == id }) else { continue }
+            notifier.remove(identifier: rule.identifier)
+        }
+        firingRuleIDs.subtract(ids)
+        activeRuleIDs = activeRuleIDs.filter { !ids.contains($0) }
+    }
+
+    /// Silences everything currently firing, whatever kind — the banner has one button and the user
+    /// should not have to know which list an alarm came from.
+    func snoozeAllActiveAlarms(minutes: Int) {
+        let ruleIDs = Set(activeRuleIDs)
+        let system = activeAlarms
+        snoozeRules(ids: ruleIDs, minutes: minutes)
+        snoozeAlarms(system, minutes: minutes)
+    }
+
+    /// Labels for the banner: the rule's own name (so "Low (night)" reads as itself) or the system
+    /// alarm's title.
+    var activeAlarmLabels: [String] {
+        let ruleLabels = activeRuleIDs.compactMap { id -> String? in
+            alarmRules.first(where: { $0.id == id })?.name
+        }
+        return ruleLabels + activeAlarms.map(\.title)
+    }
+
+    private static func loadAlarmRules(
+        in defaults: UserDefaults,
+        migratingFrom thresholds: AlarmThresholds
+    ) -> [AlarmRule] {
+        guard let data = defaults.data(forKey: Self.alarmRulesDefaultsKey),
+              let rules = try? JSONDecoder().decode([AlarmRule].self, from: data),
+              !rules.isEmpty
+        else {
+            // First launch after the update: carry over the thresholds the user already had, so a
+            // carefully tuned hypo limit is not silently reset to the default.
+            let migrated = AlarmRule.migratedFrom(thresholds)
+            saveAlarmRules(migrated, in: defaults)
+            return migrated
+        }
+        return rules
+    }
+
+    private static func saveAlarmRules(_ rules: [AlarmRule], in defaults: UserDefaults) {
+        guard let data = try? JSONEncoder().encode(rules) else { return }
+        defaults.set(data, forKey: Self.alarmRulesDefaultsKey)
+    }
+
+    private static func loadAlarmSchedule(in defaults: UserDefaults) -> AlarmSchedule {
+        guard let data = defaults.data(forKey: Self.alarmScheduleDefaultsKey),
+              let schedule = try? JSONDecoder().decode(AlarmSchedule.self, from: data) else {
+            return AlarmSchedule()
+        }
+        return schedule
+    }
+
+    private static func saveAlarmSchedule(_ schedule: AlarmSchedule, in defaults: UserDefaults) {
+        guard let data = try? JSONEncoder().encode(schedule) else { return }
+        defaults.set(data, forKey: Self.alarmScheduleDefaultsKey)
     }
 
     func updateThresholds(_ t: AlarmThresholds) {
@@ -480,12 +666,26 @@ enum RefreshScope {
         }
     }
 
-    func refresh(scope: RefreshScope = .full) async throws {
+    /// Returns `false` when the call was skipped because another pass was already running.
+    @discardableResult
+    func refresh(scope: RefreshScope = .full) async throws -> Bool {
         ensureConfigured()
+        // One pass at a time. Five independent sources call this within the same second — the
+        // foreground timer, the background audio tick, `BGAppRefreshTask`, `BGProcessingTask` and the
+        // realtime socket — and `NightscoutClientLive` being an actor makes that WORSE rather than
+        // better: overlapping calls queue instead of collapsing, so a burst of three light ticks
+        // becomes nine back-to-back HTTP round trips. Skipping is the honest answer because callers
+        // re-read the store's state afterwards, and the next tick re-evaluates `isStale` /
+        // `isFullStale` from scratch. The one caller that scores the outcome — the background tick's
+        // miss counter — reads the returned `Bool`, so a skip is not miscounted as a missed reading.
+        guard !refreshInFlight else { return false }
+        refreshInFlight = true
+        defer { refreshInFlight = false }
         switch scope {
         case .full: try await refreshFull()
         case .light: try await refreshLight()
         }
+        return true
     }
 
     private func refreshLight() async throws {
@@ -599,25 +799,54 @@ enum RefreshScope {
         // A full sweep is 20 pages of 100 with `since: nil`. Once a window is held, read only what
         // changed and take a complete sweep again every `treatmentReconcileInterval`, so edits and
         // deletions still propagate but the steady-state cost is one page.
-        let needsTreatmentSweep = treatments.isEmpty
-            || Date().timeIntervalSince(lastTreatmentSweep) > Self.treatmentReconcileInterval
+        // No `treatments.isEmpty` clause: it outlived its purpose and defeated the attempt tracking
+        // below. A master whose unpaged sweep keeps failing never populates `treatments`, so the
+        // emptiness test forced the full 20-page sweep on EVERY refresh forever — the one case the
+        // attempt timestamp exists to stop. The very first pass is covered anyway, because
+        // `lastTreatmentSweep` starts at `.distantPast`.
+        let needsTreatmentSweep = Date().timeIntervalSince(lastTreatmentSweep) > Self.treatmentReconcileInterval
         // One minute of overlap absorbs clock skew between this device and the server's `srvModified`.
         let treatmentsSince: Date? = needsTreatmentSweep ? nil : lastTreatmentSync?.addingTimeInterval(-60)
-        do {
-            let t = try await client.fetchTreatments(since: treatmentsSince)
-            if treatmentsSince == nil {
-                replaceTreatments(t)
-                lastTreatmentSweep = Date()
-            } else {
-                mergeTreatments(t)
-            }
-            lastTreatmentSync = Date()
-            // The full sweep is a superset of what `sweepRecentTreatments` would fetch, so it also
-            // satisfies the light path's throttle rather than having it re-page a minute later.
-            lastRecentTreatmentSweep = Date()
-            relayAnnouncementIfNeeded(in: t)
-        } catch is CancellationError { return }
-        catch { firstError = firstError ?? RefreshError.stage("treatments", error) }
+        // `treatmentsSince == nil` means two different things: "do a full sweep" and "we have no sync
+        // point, so fetch everything". After a sweep that failed there is no sync point, so the
+        // incremental path collapses back into the same unpaged 20-page request — which is how a
+        // broken `/treatments` paging kept costing a full sweep on every refresh. That is the one
+        // combination worth skipping: a sweep was already attempted inside this window and there is
+        // no cheaper read to fall back to. The next window retries it. `firstError` is not set on this
+        // path: the failing attempt already reported it, exactly like `sweepRecentTreatments`.
+        let cheapIncrementalReadAvailable = treatmentsSince != nil
+        let sweepWindowElapsed = needsTreatmentSweep
+        if cheapIncrementalReadAvailable || sweepWindowElapsed {
+            var treatmentsOk = false
+            do {
+                let t = try await client.fetchTreatments(since: treatmentsSince)
+                if treatmentsSince == nil {
+                    replaceTreatments(t)
+                } else {
+                    mergeTreatments(t)
+                }
+                treatmentsOk = true
+                // The full sweep is a superset of what `sweepRecentTreatments` would fetch, so it also
+                // satisfies the light path's throttle rather than having it re-page a minute later.
+                lastRecentTreatmentSweep = Date()
+                relayAnnouncementIfNeeded(in: t)
+            } catch is CancellationError { return }
+            catch { firstError = firstError ?? RefreshError.stage("treatments", error) }
+            // `lastTreatmentSweep` records the ATTEMPT, not the success.
+            //
+            // It used to advance only after a successful unpaged sweep, so a master whose
+            // `/treatments?skip=N` paging 500s while everything else works left `needsTreatmentSweep`
+            // permanently true: every single refresh — including every background tick — re-issued the
+            // whole 20-page sweep, and a failure the user could do nothing about burned the battery the
+            // keep-alive is supposed to protect. `lastTreatmentSync` still only advances on success, so a
+            // broken sweep degrades to the cheap incremental read as soon as one page succeeds.
+            lastTreatmentSweep = Date()
+            // THIS stage's success, not the pass's: a failing `entries` read set `firstError` above,
+            // and keying the sync point to the whole pass meant a master with a flaky glucose read left
+            // `lastTreatmentSync` nil — so the next pass inside the reconcile window had no cheap
+            // incremental read available and skipped treatments entirely.
+            if treatmentsOk { lastTreatmentSync = Date() }
+        }
 
         do {
             try await applyDeviceStatus()
@@ -637,7 +866,10 @@ enum RefreshScope {
             careEvents = care
         }
 
-        if let history = try? await client.fetchDeviceStatusHistory(since: Date().addingTimeInterval(-12 * 3600)) {
+        // 24 h, not 12, so the Graphs screen's 24 h range is not cut at noon by the window. The request
+        // is still capped at 288 documents server-side, so a chatty uploader covers less — GraphsView
+        // says so instead of drawing a silently half-empty chart.
+        if let history = try? await client.fetchDeviceStatusHistory(since: Date().addingTimeInterval(-24 * 3600)) {
             deviceStatusHistory = history
         }
 
@@ -795,7 +1027,10 @@ enum RefreshScope {
         return false
     }
 
-    private func evaluateAlarms() {
+    /// Internal rather than private so the fire/retract bookkeeping is testable: the interesting
+    /// cases (a rule that stops breaching, a snooze that expires) need a state change with no
+    /// network round trip behind it, and every one of them is a pure function of the store's fields.
+    func evaluateAlarms() {
         // An app with no Nightscout configured has nothing to be stale ABOUT, and one that has never
         // completed a single fetch cannot tell "the CGM died" from "we have not started yet". Both
         // satisfy `AlarmEngineLive`'s `.noData` conditions, so a freshly installed app posted a
@@ -807,11 +1042,15 @@ enum RefreshScope {
         // the error path, outside this function, and is deliberately not gated here.
         guard !(client is UnconfiguredClient), lastAnyRefresh != .distantPast else {
             activeAlarms = []
+            // Rules too: the banner must not keep offering to snooze an alarm that is no longer
+            // being evaluated, and its notification is retracted below by the same diff.
+            firingRuleIDs = []
+            activeRuleIDs = []
             return
         }
 
         // `lastUpdate` now only answers "have we ever reached the server at all". Freshness is
-        // measured from the reading timestamp inside the engine — see `AlarmEngineLive.evaluate`.
+        // measured from the reading timestamp inside the engine — see `AlarmEngineLive.isNoData`.
         // Either scope proves the link is alive, so both count here; `isStale` deliberately still
         // tracks only `lastRefresh`, because only a full refresh may satisfy `refreshIfStale()`.
         let lastSuccessfulUpdate = lastAnyRefresh
@@ -819,24 +1058,14 @@ enum RefreshScope {
 
         // Do NOT guard on `readings.first`: an empty feed is a `.noData` condition, and guarding
         // here is exactly what made that branch unreachable for a follower that has never fetched.
-        if let alarm = alarmEngine.evaluate(
+        if alarmEngine.isNoData(
             latest: readings.first,
             lastUpdate: lastSuccessfulUpdate,
             now: Date(),
-            thresholds: thresholds
-        ), alarm != .connectionLost {
-            scheduleThrottled(alarm)
-            active.append(alarm)
-        }
-
-        if let minPredBg = loopStatus?.reason?.minPredBg,
-           let predictedAlarm = alarmEngine.evaluatePredictedLow(
-               minPredBgMgdl: minPredBg,
-               thresholdMgdl: thresholds.low,
-               now: Date()
-           ) {
-            scheduleThrottled(predictedAlarm)
-            active.append(predictedAlarm)
+            staleMinutes: thresholds.staleMinutes
+        ), !alarmEngine.isSnoozed(.noData, now: Date()) {
+            scheduleThrottled(.noData)
+            active.append(.noData)
         }
 
         // A condition that CLEARED must alert again the instant it returns, so forget its post time.
@@ -847,7 +1076,54 @@ enum RefreshScope {
         lastAlarmPostAt = lastAlarmPostAt.filter { stillRaised.contains($0.key) }
 
         activeAlarms = active
+        evaluateAlarmRules(now: Date())
     }
+
+    /// The glucose rules, evaluated against the newest reading and the master's own prediction trough.
+    ///
+    /// The diff against `firingRuleIDs` is the whole point: something that has just started firing gets
+    /// a notification, and something that has just stopped gets its notification removed. Neither
+    /// half existed before rules — every alarm re-posted every five minutes and nothing was ever
+    /// retracted.
+    private func evaluateAlarmRules(now: Date) {
+        let readingMgdl = readings.first?.mgdl
+        let predictionMgdl = loopStatus?.reason?.minPredBg
+
+        let firing = AlarmRuleEvaluator.firingRuleIDs(
+            rules: alarmRules,
+            readingMgdl: readingMgdl,
+            predictionMgdl: predictionMgdl,
+            schedule: alarmSchedule,
+            previouslyFiring: firingRuleIDs,
+            now: now
+        )
+
+        for id in firing.subtracting(firingRuleIDs) {
+            guard let rule = alarmRules.first(where: { $0.id == id }) else { continue }
+            notifier.post(
+                title: rule.name,
+                body: Self.ruleBody(for: rule, readingMgdl: readingMgdl, predictionMgdl: predictionMgdl),
+                identifier: rule.identifier,
+                criticalCandidate: rule.type == .urgentLow || rule.type == .urgentHigh
+            )
+        }
+        for id in firingRuleIDs.subtracting(firing) {
+            guard let rule = alarmRules.first(where: { $0.id == id }) else { continue }
+            // Retract: take the delivered notification back so a resolved hypo does not keep sitting
+            // in Notification Centre as if it were still happening.
+            notifier.remove(identifier: rule.identifier)
+        }
+
+        firingRuleIDs = firing
+        activeRuleIDs = alarmRules.filter { firing.contains($0.id) }.map(\.id)
+    }
+
+    private static func ruleBody(for rule: AlarmRule, readingMgdl: Int?, predictionMgdl: Int?) -> String {
+        let value = rule.type == .predictedLow ? predictionMgdl : readingMgdl
+        guard let value else { return rule.type.body }
+        return String(format: String(localized: "alarm.rule_body"), value, rule.thresholdMgdl)
+    }
+
 
     /// Silences the given alarms for `minutes`, both in the engine (so they stop
     /// re-firing notifications on the next refresh) and in `activeAlarms` (so the
@@ -868,8 +1144,8 @@ enum RefreshScope {
     /// The snapshot is always persisted so the widget's timeline provider reads the
     /// freshest data whenever the system next asks for it.
     ///
-    /// Widget reload fires only when the reading actually changed (or `force`) to
-    /// stay under the timeline reload budget.
+    /// App-initiated widget reloads are rationed only while they would be charged — see
+    /// `shouldReloadWidget` and `widgetReloadFloor`.
     ///
     /// Live Activity update fires only when the reading changed AND at most once every
     /// `liveActivityPushInterval` (5 min) — see `shouldPushLiveActivity`. The old comment here
@@ -894,16 +1170,39 @@ enum RefreshScope {
             // watch is a separate device and needs its own relay — see WatchConnectivityBridge.
             WatchConnectivityBridge.shared.push(snapshot: snap, config: config)
 
-            // Push the ladder back out on every confirmed reading, whatever the keep-alive mode. If
-            // the process dies before the next one, the system delivers the rungs on our behalf —
-            // the only alarm path that survives a force-quit without APNs, and the one that matters
-            // MOST when the audio keep-alive is off. See `setKeepAliveMode`.
-            deadManSwitch.rearm(reference: latest.date)
-
             readingChanged = force || latest.date != lastPushedReadingDate
+            let now = Date()
+
+            // Push the ladder back out on every confirmed reading, whatever the keep-alive mode, and
+            // keep the floor rung moving while the feed is dead — see `shouldRearmDeadMan`. If the
+            // process dies, the system delivers the rungs on our behalf: the only alarm path that
+            // survives a force-quit without APNs, and the one that matters MOST when the audio
+            // keep-alive is off. See `setKeepAliveMode`.
+            if Self.shouldRearmDeadMan(
+                readingChanged: readingChanged,
+                reference: latest.date,
+                lastArmAt: lastDeadManArmAt,
+                now: now
+            ) {
+                lastDeadManArmAt = now
+                deadManSwitch.rearm(reference: latest.date, now: now)
+            }
+
             if readingChanged {
+                let staleSeconds = Double(thresholds.staleMinutes) * 60
+                let wasStale = lastPushedReadingDate.map { now.timeIntervalSince($0) > staleSeconds } ?? true
                 lastPushedReadingDate = latest.date
-                WidgetCenter.shared.reloadAllTimelines()
+
+                if Self.shouldReloadWidget(
+                    force: force,
+                    wasStale: wasStale,
+                    budgetExempt: isWidgetReloadBudgetExempt(),
+                    lastReloadAt: lastWidgetReloadAt,
+                    now: now
+                ) {
+                    lastWidgetReloadAt = now
+                    WidgetCenter.shared.reloadTimelines(ofKind: Self.widgetKind)
+                }
             }
 
             updateGlucoseNotification(force: force)
@@ -1010,8 +1309,24 @@ enum RefreshScope {
     private var lastTreatmentSync: Date?
 
     private func replaceTreatments(_ fresh: [Treatment]) {
-        treatments = fresh
-        runningModeRecords = RunningModeParser.records(from: fresh)
+        treatments = Self.cappedTreatments(fresh)
+        runningModeRecords = RunningModeParser.records(from: treatments)
+    }
+
+    /// Newest-first cap on the in-memory treatment window.
+    ///
+    /// `treatments` was the one collection in the store with no bound: `readings` is capped at 288,
+    /// `deviceStatusHistory` and `careEvents` are replaced wholesale — but a `mergeTreatments` from an
+    /// incremental read or a realtime socket push only ever unions, so a master that stopped publishing
+    /// RunningMode rows (or a server that 500s on paging) left the array growing across days of
+    /// background running, with a full re-sort and array copy on every push. The cap is one full
+    /// sweep's worth — `fetchTreatments(since: nil)` returns at most 20 pages of 100 — so a healthy
+    /// master can never hit it, and the oldest rows are ones nothing on screen shows: the Home chart
+    /// windows them, and History fetches its own history.
+    nonisolated static let maxRetainedTreatments = 2000
+
+    nonisolated static func cappedTreatments(_ sorted: [Treatment]) -> [Treatment] {
+        sorted.count <= maxRetainedTreatments ? sorted : Array(sorted.prefix(maxRetainedTreatments))
     }
 
     /// Union by id, newest first. Deliberately additive: an incremental fetch or a realtime push

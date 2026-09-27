@@ -4,9 +4,10 @@ import Charts
 struct GlucoseChartView: View {
     @ObservedObject var store: AppStore
     @Binding var selectedHours: Int
-    @Binding var showIOB: Bool
-    @Binding var showCOB: Bool
-    @Binding var showSens: Bool
+    /// Which secondary graphs the user has switched on under the glucose curve. AAPS calls these
+    /// "secondary graphs"; every one of them is an independent measure and gets its own axis, so a
+    /// list — not a set of booleans — is what survives a new series being added.
+    @Binding var subCharts: [GraphSeries]
     @Binding var tappedTreatment: Treatment?
 
     private var units: GlucoseUnits { store.displayUnits }
@@ -44,9 +45,11 @@ struct GlucoseChartView: View {
     }
 
     private var actualBasalSegmentsInWindow: [ActualBasalSegment] {
+        // The same call the basal-rate graph panel makes, so the icicle band and that panel can never
+        // disagree about what the pump delivered.
         actualBasalSegments(
-            scheduled: basalSegmentsInWindow,
-            tempBasal: tempBasalTreatmentsInWindow,
+            profile: store.profile,
+            tempBasals: tempBasalTreatmentsInWindow,
             windowStart: cutoff,
             windowEnd: chartXEnd
         )
@@ -64,12 +67,6 @@ struct GlucoseChartView: View {
         if !pred.zt.isEmpty  { lines.append(PredictionLine(color: .cyan, points: pts(pred.zt))) }
         if !pred.uam.isEmpty { lines.append(PredictionLine(color: .yellow, points: pts(pred.uam))) }
         return lines
-    }
-
-    private var statusInWindow: [DeviceStatusEntry] {
-        store.deviceStatusHistory
-            .filter { $0.date >= cutoff }
-            .sorted { $0.date < $1.date }
     }
 
     // MARK: - Chart layout helpers
@@ -145,9 +142,17 @@ struct GlucoseChartView: View {
             .labelsHidden()
             HStack(spacing: 6) {
                 Spacer()
-                subChartToggle("IOB", active: showIOB, color: .blue) { showIOB.toggle() }
-                subChartToggle("COB", active: showCOB, color: .orange) { showCOB.toggle() }
-                subChartToggle("Sens", active: showSens, color: .mint, enabled: hasSensData) { showSens.toggle() }
+                GraphSeriesToggles(
+                    store: store,
+                    cutoff: cutoff,
+                    end: chartXEnd,
+                    selection: $subCharts,
+                    // The BG chart is the one place with room for a couple of stacked panels, so the
+                    // row offers the four measures a caregiver reads *while* looking at glucose. The
+                    // full set lives on the Graphs screen.
+                    options: [.iob, .cob, .deviation, .dynamicISF]
+                )
+                .frame(maxWidth: 260)
             }
             Chart { chartContent }
                 .chartYScale(domain: yDomain)
@@ -179,9 +184,15 @@ struct GlucoseChartView: View {
                     .padding()
                 }
                 .frame(height: 250)
-            if showIOB && !statusInWindow.isEmpty { iobChart }
-            if showCOB && !statusInWindow.isEmpty { cobChart }
-            if showSens && hasSensData { sensChart }
+            ForEach(subCharts) { series in
+                GraphPanel(
+                    series: series,
+                    overlay: series.suggestedOverlay,
+                    store: store,
+                    cutoff: cutoff,
+                    end: chartXEnd
+                )
+            }
         }
     }
 
@@ -252,157 +263,6 @@ struct GlucoseChartView: View {
             .foregroundStyle(.green.opacity(0.4)).lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 4]))
         RuleMark(y: .value("H", yVal(Double(store.thresholds.high))))
             .foregroundStyle(.green.opacity(0.4)).lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 4]))
-    }
-
-    // MARK: - IOB / COB sub-charts
-
-    private var iobChart: some View {
-        let values = statusInWindow.map { $0.iob }
-        let absMax = max(values.map { abs($0) }.max() ?? 0, 0.5)
-        let yRange = (-absMax * 1.2)...(absMax * 1.2)
-        return Chart {
-            ForEach(statusInWindow) { e in
-                AreaMark(
-                    x: .value("T", e.date),
-                    yStart: .value("base", 0.0),
-                    yEnd: .value("IOB", e.iob)
-                )
-                .foregroundStyle(Color.blue.opacity(0.7))
-                .interpolationMethod(.monotone)
-            }
-            RuleMark(y: .value("Zero", 0.0))
-                .foregroundStyle(Color.secondary.opacity(0.35))
-                .lineStyle(StrokeStyle(lineWidth: 0.5))
-        }
-        .chartXScale(domain: cutoff...chartXEnd)
-        .chartYScale(domain: yRange)
-        .chartXAxis(.hidden)
-        .chartYAxis {
-            AxisMarks(values: .automatic(desiredCount: 3)) { _ in
-                AxisGridLine().foregroundStyle(Color.white.opacity(0.1))
-                AxisValueLabel { EmptyView() }
-            }
-        }
-        .frame(height: 90)
-        .overlay(alignment: .topLeading) {
-            Text("IOB").font(.caption2).bold().foregroundColor(.blue)
-                .padding(.leading, 6).padding(.top, 4)
-        }
-    }
-
-    private var cobChart: some View {
-        let maxCOB = max(statusInWindow.map { $0.cob }.max() ?? 0, 10.0)
-        return Chart {
-            ForEach(statusInWindow) { e in
-                AreaMark(
-                    x: .value("T", e.date),
-                    yStart: .value("base", 0.0),
-                    yEnd: .value("COB", e.cob)
-                )
-                .foregroundStyle(Color.orange.opacity(0.7))
-                .interpolationMethod(.monotone)
-            }
-            RuleMark(y: .value("Zero", 0.0))
-                .foregroundStyle(Color.secondary.opacity(0.35))
-                .lineStyle(StrokeStyle(lineWidth: 0.5))
-        }
-        .chartXScale(domain: cutoff...chartXEnd)
-        .chartYScale(domain: 0...(maxCOB * 1.2))
-        .chartXAxis(.hidden)
-        .chartYAxis {
-            AxisMarks(values: .automatic(desiredCount: 3)) { _ in
-                AxisGridLine().foregroundStyle(Color.white.opacity(0.1))
-                AxisValueLabel { EmptyView() }
-            }
-        }
-        .frame(height: 90)
-        .overlay(alignment: .topLeading) {
-            Text("COB").font(.caption2).bold().foregroundColor(.orange)
-                .padding(.leading, 6).padding(.top, 4)
-        }
-    }
-
-    /// The dynamic ISF actually applied this cycle (`variable_sens`), converted to `displayUnits`.
-    private func sensVal(_ raw: Double) -> Double {
-        guard let profileUnits = store.profile?.units else { return raw }
-        return convertUnit(value: raw, from: profileUnits, to: units)
-    }
-
-    private var hasSensData: Bool {
-        statusInWindow.contains { $0.variableSens != nil || $0.sensitivityRatio != nil }
-    }
-
-    /// Combined ISF chart: `variable_sens` (pink, solid) drawn on its own true axis in `displayUnits`,
-    /// with the autosens/dynamic-ISF ratio (`sensitivityRatio`, mint, dashed) overlaid on the same
-    /// canvas by linearly rescaling its observed range onto the ISF axis — the two aren't the same
-    /// unit, so the dashed line's absolute Y position only encodes relative movement, not a value the
-    /// axis labels apply to (hence the min/max % caption instead of a second axis).
-    private var sensChart: some View {
-        let vsensVals = statusInWindow.compactMap { $0.variableSens }.map(sensVal)
-        let vLo = vsensVals.min() ?? 0
-        let vHi = vsensVals.max() ?? 1
-        let vPad = max((vHi - vLo) * 0.15, sensVal(2))
-        let yRange = (vLo - vPad)...(vHi + vPad)
-
-        let ratios = statusInWindow.compactMap { $0.sensitivityRatio }
-        let rLo = ratios.min() ?? 1
-        let rHi = ratios.max() ?? 1
-        let rSpan = max(rHi - rLo, 0.01)
-        func rescaledRatio(_ r: Double) -> Double {
-            yRange.lowerBound + (r - rLo) / rSpan * (yRange.upperBound - yRange.lowerBound)
-        }
-
-        return VStack(alignment: .leading, spacing: 0) {
-            Chart {
-                ForEach(statusInWindow.filter { $0.variableSens != nil }) { e in
-                    LineMark(x: .value("T", e.date), y: .value("ISF", sensVal(e.variableSens ?? 0)), series: .value("s", "vsens"))
-                }
-                .foregroundStyle(Color.pink)
-                .interpolationMethod(.monotone)
-                if !ratios.isEmpty {
-                    ForEach(statusInWindow.filter { $0.sensitivityRatio != nil }) { e in
-                        LineMark(x: .value("T", e.date), y: .value("Ratio", rescaledRatio(e.sensitivityRatio ?? 1)), series: .value("s", "sens"))
-                    }
-                    .foregroundStyle(Color.mint)
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                }
-            }
-            .chartXScale(domain: cutoff...chartXEnd)
-            .chartYScale(domain: yRange)
-            .chartXAxis(.hidden)
-            .chartYAxis {
-                AxisMarks(values: .automatic(desiredCount: 3)) { _ in
-                    AxisGridLine().foregroundStyle(Color.white.opacity(0.1))
-                    AxisValueLabel { EmptyView() }
-                }
-            }
-            .frame(height: 90)
-            .overlay(alignment: .topLeading) {
-                HStack(spacing: 6) {
-                    Text("ISF").font(.caption2).bold().foregroundColor(.pink)
-                    if !ratios.isEmpty {
-                        Text("Ratio \(Int(rLo * 100))–\(Int(rHi * 100))%").font(.caption2).bold().foregroundColor(.mint)
-                    }
-                }
-                .padding(.leading, 6).padding(.top, 4)
-            }
-        }
-    }
-
-    // MARK: - Helpers
-
-    private func subChartToggle(_ label: String, active: Bool, color: Color, enabled: Bool = true, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(active && enabled ? color : Color.primary.opacity(0.1))
-                .foregroundColor(active && enabled ? .white : .primary)
-                .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.4)
     }
 
 }

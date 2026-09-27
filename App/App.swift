@@ -2,6 +2,7 @@ import SwiftUI
 import BackgroundTasks
 import UserNotifications
 import AVFoundation
+import UIKit
 
 @main
 struct AAPSClientApp: App {
@@ -10,7 +11,14 @@ struct AAPSClientApp: App {
     private let writer: NsTreatmentWriter
     private let bgScheduler: BackgroundScheduler
     private let keepAlive: AudioKeepAlive
-    private let backgroundTick = BackgroundTickCoordinator()
+    private let backgroundTick: BackgroundTickCoordinator
+    /// The single entry point for "hold the process alive and keep polling in the background".
+    ///
+    /// Three paths need it and they MUST share one implementation, or they drift apart the way the
+    /// previous two had: the `.background` scene transition, the `BGAppRefreshTask` wake-up, and the
+    /// `BGProcessingTask` resurrection. Captured as a local closure here because `init` cannot read
+    /// `self` before every stored property is initialised.
+    private let holdBackground: @MainActor (KeepAliveMode) -> Void
 
     init() {
         // Credentials live on the shared keychain group so the widget can read them. Move them once
@@ -54,24 +62,40 @@ struct AAPSClientApp: App {
         // without touching `self`, which is not yet fully initialized here.
         let keepAlive = AudioKeepAlive()
         self.keepAlive = keepAlive
+        // Widget reloads are not charged while we are foreground or holding the audio session; see
+        // `AppStore.widgetReloadFloor`.
+        store.isWidgetReloadBudgetExempt = { [keepAlive] in
+            UIApplication.shared.applicationState == .active || keepAlive.isBackgroundKeepAliveActive
+        }
+        let tick = BackgroundTickCoordinator()
+        backgroundTick = tick
+        let holdBackground: @MainActor (KeepAliveMode) -> Void = { [keepAlive, store, tick] mode in
+            keepAlive.enterBackground(
+                mode: mode,
+                // CGM-aligned cadence via the same coordinator the foreground path uses, so misses
+                // are scored and the ramp works. The old resurrect handler hardcoded a fixed 60 s
+                // and bypassed the coordinator: one night-time wake-up left the phone burning a
+                // light refresh every minute until the user next opened the app.
+                nextDelay: { tick.nextDelay(mode: mode, lastReadingDate: store.readings.first?.date) },
+                onTick: { Task { await tick.tick(store: store) } }
+            )
+            // Hard stop unless the audio keep-alive is actually going to hold the process: a socket
+            // that survives into suspension wedges half-open and the server keeps pushing into a dead
+            // pipe until `pingTimeout`.
+            store.realtime.applicationDidEnterBackground(
+                keepAliveActive: keepAlive.isAudioKeepAliveEnabled && mode.shouldKeepAlive
+            )
+        }
+        self.holdBackground = holdBackground
         // A BGAppRefresh wake-up is the only way back if the audio keep-alive
         // died while the process was suspended.
         bgScheduler = BackgroundScheduler(
             store: store,
-            onWake: { keepAlive.ensurePlaying() },
-            onResurrect: {
-                // BGProcessing draws from a separate, charging/idle-biased budget and is the
-                // resurrection path: audio, the socket and the dead-man ladder all die with a
-                // suspended process. Re-drive the keep-alive and the socket from scratch.
-                keepAlive.enterBackground(
-                    mode: store.keepAliveMode,
-                    nextDelay: { BackgroundPollSchedule.aggressiveInterval },
-                    onTick: { Task { try? await store.refresh(scope: .light) } }
-                )
-                store.realtime.applicationDidEnterBackground(
-                    keepAliveActive: keepAlive.isAudioKeepAliveEnabled && store.keepAliveMode.shouldKeepAlive
-                )
-            }
+            onWake: { holdBackground(store.keepAliveMode) },
+            // BGProcessing draws from a separate, charging/idle-biased budget and is the
+            // resurrection path: audio, the socket and the dead-man ladder all die with a
+            // suspended process. Re-drive the keep-alive and the socket from scratch.
+            onResurrect: { holdBackground(store.keepAliveMode) }
         )
         // BGTaskScheduler launch handlers MUST be registered before the app finishes
         // launching. Registering from a SwiftUI `.task` (post-launch) throws an
@@ -102,6 +126,11 @@ struct AAPSClientApp: App {
                     StatisticsView(store: store)
                 }
                 .tabItem { Label("Statistics", systemImage: "chart.bar") }
+
+                NavigationStack {
+                    GraphsView(store: store)
+                }
+                .tabItem { Label("tab.graphs", systemImage: "chart.xyaxis.line") }
             }
             .task {
                 bgScheduler.schedule()
@@ -117,29 +146,17 @@ struct AAPSClientApp: App {
                 // Realtime is a pure latency optimisation layered over the existing poll: it never
                 // becomes the only path to data, and a failure here is silent by construction.
                 store.realtime.start()
-                enterForeground()
+                enterScene(scenePhase)
             }
             .onChange(of: scenePhase) { phase in
-                switch phase {
-                case .active:
-                    // Foreground polling. The tick is light by default and takes the ~28-request
-                    // full pass only on the five-minute cadence — see `AppStore.refreshForeground`.
-                    backgroundTick.reset()
-                    store.realtime.applicationWillEnterForeground()
-                    enterForeground()
-                case .background:
-                    bgScheduler.schedule()
-                    enterBackground(mode: store.keepAliveMode)
-                default:
-                    break
-                }
+                enterScene(phase)
             }
             .onChange(of: store.keepAliveMode) { mode in
                 // The setting has to bite immediately: writing UserDefaults alone left a playing
                 // AVAudioPlayer and a live watchdog running in a mode the user explicitly switched
                 // off, and left the socket open on a process that is about to be suspended.
                 if scenePhase == .background {
-                    enterBackground(mode: mode)
+                    holdBackground(mode)
                 } else {
                     enterForeground()
                 }
@@ -156,24 +173,32 @@ struct AAPSClientApp: App {
         keepAlive.enterForeground { Task { await store.refreshForeground() } }
     }
 
+    /// One place that maps a scene phase to the background machinery, called both from `.task`
+    /// and from `.onChange`.
+    ///
+    /// Routing the *initial* phase through here is the fix for the launch-from-background case:
+    /// `.onChange` never fires for the value a view mounts with, and a process iOS relaunches for a
+    /// `BGAppRefreshTask`/`BGProcessingTask` mounts with `.background` already set. That path used to
+    /// refresh exactly once and go back to sleep with no audio session and no poll chain at all,
+    /// which is the "background updates stop until the app is opened" symptom.
     @MainActor
-    private func enterBackground(mode: KeepAliveMode) {
-        keepAlive.enterBackground(
-            mode: mode,
-            nextDelay: {
-                backgroundTick.nextDelay(
-                    mode: mode,
-                    lastReadingDate: store.readings.first?.date
-                )
-            },
-            onTick: { Task { await backgroundTick.tick(store: store) } }
-        )
-        // Hard stop unless the audio keep-alive is actually going to hold the process: a socket that
-        // survives into suspension wedges half-open and the server keeps pushing into a dead pipe
-        // until `pingTimeout`.
-        store.realtime.applicationDidEnterBackground(
-            keepAliveActive: keepAlive.isAudioKeepAliveEnabled && mode.shouldKeepAlive
-        )
+    private func enterScene(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            // Foreground polling. The tick is light by default and takes the ~28-request
+            // full pass only on the five-minute cadence — see `AppStore.refreshForeground`.
+            backgroundTick.reset()
+            // A submitted request can be lost (a swallowed `submit` error, or a background relaunch
+            // that never reached `body`). Foregrounding is the one guaranteed moment to put them back.
+            bgScheduler.schedule()
+            store.realtime.applicationWillEnterForeground()
+            enterForeground()
+        case .background:
+            bgScheduler.schedule()
+            holdBackground(store.keepAliveMode)
+        default:
+            break
+        }
     }
 }
 

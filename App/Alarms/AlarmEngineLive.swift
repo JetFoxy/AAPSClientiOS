@@ -1,13 +1,18 @@
 import Foundation
 
+/// The system alarms — the ones the user cannot configure a threshold for.
+///
+/// Glucose alarms are NOT here any more: they moved to the `AlarmRule` list (`App/Alarms/AlarmRule.swift`)
+/// because a follower needs per-rule thresholds, day/night windows and several rules of the same
+/// type, none of which a single `AlarmThresholds` set can express. What remains is the part that
+/// describes the app's own health rather than the glucose: no data, and (via `AppStore`) a lost link.
 protocol AlarmEngine {
     /// - Parameter latest: the newest reading, or nil when nothing has ever been
     ///   fetched. `nil` is a `.noData` condition, not a "skip evaluation" one — the
     ///   caller must pass it through rather than guarding on it.
     /// - Parameter lastUpdate: last successful HTTP fetch. Liveness of the *link*
-    ///   only; freshness comes from `latest.date`. See `AlarmEngineLive.evaluate`.
-    func evaluate(latest: GlucoseReading?, lastUpdate: Date, now: Date, thresholds: AlarmThresholds) -> AlarmType?
-    func evaluatePredictedLow(minPredBgMgdl: Int?, thresholdMgdl: Int, now: Date) -> AlarmType?
+    ///   only; freshness comes from `latest.date`. See `AlarmEngineLive.isNoData`.
+    func isNoData(latest: GlucoseReading?, lastUpdate: Date, now: Date, staleMinutes: Int) -> Bool
     func schedule(_ type: AlarmType)
     func snooze(_ type: AlarmType, until: Date)
     func isSnoozed(_ type: AlarmType, now: Date) -> Bool
@@ -42,8 +47,7 @@ final class AlarmEngineLive: AlarmEngine {
     /// - `latest.date` is the only measure of *freshness*. A frozen CGM behind a
     ///   healthy Nightscout keeps answering HTTP 200 forever, so measuring
     ///   staleness from the fetch made "No Data" unreachable in exactly the most
-    ///   common real CGM failure, and left the engine happily raising
-    ///   urgentLow/low/high against a glucose value hours old.
+    ///   common real CGM failure.
     /// - `lastUpdate` only answers "have we ever reached the server at all". It
     ///   belongs to the `.connectionLost` path, which lives in `AppStore` because
     ///   only the caller knows whether the request threw.
@@ -54,30 +58,12 @@ final class AlarmEngineLive: AlarmEngine {
     /// client-control Ping instead. Likewise, on an upstream master a devicestatus
     /// gap during a severe hypo is expected (sub-39 readings stop the loop), so a
     /// future "master unreachable" heuristic must stay silent below 39 mg/dL.
-    func evaluate(latest: GlucoseReading?, lastUpdate: Date, now: Date, thresholds: AlarmThresholds) -> AlarmType? {
-        guard let reading = latest else {
-            return nonSnoozed(.noData, now: now)
-        }
-
-        // A follower that has never completed a fetch is holding cached or seeded
-        // readings whose age proves nothing. Fail loud rather than silent.
-        if lastUpdate == .distantPast {
-            return nonSnoozed(.noData, now: now)
-        }
-
-        let readingAge = now.timeIntervalSince(reading.date)
-        if readingAge > Double(thresholds.staleMinutes * 60) {
-            return nonSnoozed(.noData, now: now)
-        }
-
-        let alarms: [AlarmType] = [
-            reading.mgdl <= thresholds.urgentLow ? .urgentLow : nil,
-            reading.mgdl > thresholds.urgentLow && reading.mgdl <= thresholds.low ? .low : nil,
-            reading.mgdl >= thresholds.urgentHigh ? .urgentHigh : nil,
-            reading.mgdl > thresholds.high && reading.mgdl < thresholds.urgentHigh ? .high : nil,
-        ].compactMap { $0 }
-
-        return alarms.first.map { nonSnoozed($0, now: now) } ?? nil
+    func isNoData(latest: GlucoseReading?, lastUpdate: Date, now: Date, staleMinutes: Int) -> Bool {
+        // A follower that has never completed a fetch is holding cached or seeded readings whose age
+        // proves nothing. Fail loud rather than silent.
+        guard let reading = latest else { return true }
+        if lastUpdate == .distantPast { return true }
+        return now.timeIntervalSince(reading.date) > Double(staleMinutes * 60)
     }
 
     func schedule(_ type: AlarmType) {
@@ -93,11 +79,6 @@ final class AlarmEngineLive: AlarmEngine {
         notifier.remove(identifier: type.identifier)
     }
 
-    func evaluatePredictedLow(minPredBgMgdl: Int?, thresholdMgdl: Int, now: Date) -> AlarmType? {
-        guard let minPredBgMgdl, minPredBgMgdl < thresholdMgdl else { return nil }
-        return nonSnoozed(.predictedLow, now: now)
-    }
-
     func isSnoozed(_ type: AlarmType, now: Date) -> Bool {
         lock.lock()
         let until = snoozed[type]
@@ -106,10 +87,6 @@ final class AlarmEngineLive: AlarmEngine {
             return true
         }
         return false
-    }
-
-    private func nonSnoozed(_ type: AlarmType, now: Date) -> AlarmType? {
-        isSnoozed(type, now: now) ? nil : type
     }
 }
 

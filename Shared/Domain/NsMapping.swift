@@ -130,12 +130,32 @@ enum NsMapping {
             let suggested = openaps?["suggested"] as? [String: Any]
             let active = enacted ?? suggested
             let iobObj = openaps?["iob"] as? [String: Any]
+            // `suggested` first, unlike IOB/COB. It is the recommendation the master computed in this
+            // cycle and the only block that reliably carries `sensitivityRatio` and the `reason`
+            // sentence — v4's `enacted` omits both. Both come from the same loop run, so the two
+            // blocks are one cycle, not two timelines.
+            let advised = suggested ?? enacted
+            let sentence = reasonNumbers(advised?["reason"] as? String)
             return DeviceStatusEntry(
                 date: date(from: ts),
                 iob: iobValue(active: active, iobObject: iobObj) ?? 0,
                 cob: cobValue(active: active) ?? 0,
+                // NOT falling back to the reason's `ISF:` here: that is the *effective* ISF, which a
+                // master with a static profile also publishes, and this field is specifically the
+                // dynamic one. Merging the two would draw a flat line on a chart labelled "dynamic
+                // ISF" for every user not running AutoISF.
                 variableSens: num(active?["variable_sens"]),
-                sensitivityRatio: num(active?["sensitivityRatio"])
+                sensitivityRatio: num(advised?["sensitivityRatio"]),
+                // Sentence only, and in PROFILE units — see the field docs in `DeviceStatusEntry`.
+                // `num(advised?["BGI"])` is deliberately NOT a fallback: a master that ever published
+                // that key in mg/dl would then disagree with the sentence for the same cycle.
+                bgi: sentence["BGI"],
+                deviation: sentence["DEV"],
+                basalIob: num(iobObj?["basaliob"]),
+                activityIob: num(iobObj?["activity"]),
+                // mg/dl, so numeric keys only — the sentence's `Target` is in profile units.
+                targetMgdl: num(advised?["targetBG"]) ?? num(advised?["current_target"]),
+                enactedBasalRate: num(enacted?["rate"])
             )
         }
     }
@@ -413,6 +433,12 @@ enum NsMapping {
     /// and falls back to the oref0-era scalars. `minPredBG`/`IOBpredBG`/`COBpredBG` do not exist on
     /// `RT` at all, so the troughs are derived from the already-parsed `predBGs` curves — without this
     /// the predicted-low alarm can never fire against a v4 master.
+    ///
+    /// The free-text `reason` sentence is deliberately NOT a fallback here: oref writes it through
+    /// `convert_bg`, so its numbers are in the PROFILE's units while these fields are mg/dl. An ISF of
+    /// 2.8 from a mmol user's sentence would be formatted as 0.2 mg/dl. The graph layer reads the
+    /// sentence separately (`DeviceStatusEntry.bgi`/`.deviation`, documented as profile units) and
+    /// converts there, where the profile's own units are known.
     private static func parseReason(from enacted: [String: Any]?, predictions preds: Predictions?) -> LoopReason {
         let e = enacted ?? [:]
         return LoopReason(
@@ -426,6 +452,34 @@ enum NsMapping {
             iobPredBg: intVal(e["IOBpredBG"]) ?? preds?.iob.min(),
             cobPredBg: intVal(e["COBpredBG"]) ?? preds?.cob.min()
         )
+    }
+
+    /// The numbers AAPS packs into its free-text `reason` sentence, keyed by uppercased name.
+    ///
+    /// oref0 spells them with colons — `"COB: 24, Dev: 5, BGI: -2.1, ISF: 49, CR: 6, Target: 100,
+    /// minPredBG 105, IOB 1.85"` — while v4's SMB writes the same sentence *without* them
+    /// (`"COB 18, Dev 4, ISF 52, Target 100"`), and several cycle types write prose instead
+    /// (`"Assuming carbs"`, `"CGM reading less than minimum"`). A segment that carries no number
+    /// simply contributes nothing, so a missing field stays `nil` rather than becoming a wrong value.
+    ///
+    /// Static and pure: it is the only way to get BGI/DEV for a follower, and a mis-parse here would
+    /// plot invented numbers on a glucose chart.
+    static func reasonNumbers(_ reason: String?) -> [String: Double] {
+        guard let reason, !reason.isEmpty else { return [:] }
+        var out: [String: Double] = [:]
+        for rawSegment in reason.split(separator: ",") {
+            let segment = rawSegment.trimmingCharacters(in: .whitespaces)
+            // "BGI: -2.1" → key "BGI", value "-2.1". "BGI -2.1" (v4) → split on whitespace instead.
+            let parts = segment.split(separator: ":", maxSplits: 1).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+            let fields = parts.count == 2
+                ? parts
+                : segment.split(whereSeparator: { $0 == " " }).map(String.init)
+            guard fields.count >= 2, let number = Double(fields[1]) else { continue }
+            out[fields[0].uppercased()] = number
+        }
+        return out
     }
 
     /// Human label for an `OpenAPS Offline` row when the master sent no `notes`.

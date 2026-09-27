@@ -38,11 +38,18 @@ enum AlarmInterruption {
         identifier.hasPrefix("alarm.")
     }
 
-    static func apply(to content: UNMutableNotificationContent, identifier: String) {
+    /// - Parameter criticalCandidate: set by a caller that knows the alarm's TYPE, which the identifier
+    ///   cannot carry: a configurable rule's id is `alarm.rule.<uuid>`, so two rules of the same
+    ///   critical type would be indistinguishable by string alone.
+    static func apply(
+        to content: UNMutableNotificationContent,
+        identifier: String,
+        criticalCandidate: Bool = false
+    ) {
         content.sound = .default
         guard isAlarm(identifier) else { return }
         content.interruptionLevel = .timeSensitive
-        if criticalAlertsGranted, criticalIdentifiers.contains(identifier) {
+        if criticalAlertsGranted, criticalIdentifiers.contains(identifier) || criticalCandidate {
             content.interruptionLevel = .critical
             content.sound = .defaultCriticalSound(withAudioVolume: 1.0)
         }
@@ -51,10 +58,19 @@ enum AlarmInterruption {
 
 final class UNNotifier: Notifier {
     func post(title: String, body: String, identifier: String) {
+        post(title: title, body: body, identifier: identifier, criticalCandidate: false)
+    }
+
+    func post(
+        title: String,
+        body: String,
+        identifier: String,
+        criticalCandidate: Bool
+    ) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        AlarmInterruption.apply(to: content, identifier: identifier)
+        AlarmInterruption.apply(to: content, identifier: identifier, criticalCandidate: criticalCandidate)
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
     }

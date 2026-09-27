@@ -127,3 +127,46 @@ final class BackgroundTickCoordinatorTests: XCTestCase {
         )
     }
 }
+
+/// Low Power Mode demoting `aggressive` to the CGM-aligned cadence is a policy decision that lives in
+/// the coordinator, not in the pure schedule, so it is tested with the coordinator.
+extension BackgroundTickCoordinatorTests {
+    func test_aggressivePollsEverySixtySeconds() {
+        let tick = BackgroundTickCoordinator()
+
+        let delay = tick.nextDelay(
+            mode: .aggressive,
+            lastReadingDate: nil,
+            lowPowerMode: false
+        )
+
+        XCTAssertEqual(delay, BackgroundPollSchedule.aggressiveInterval, accuracy: 0.001)
+    }
+
+    func test_lowPowerModeDropsAggressiveToCgmCadence() {
+        let tick = BackgroundTickCoordinator()
+        // A reading that arrived just now would otherwise not be polled for another ~5 minutes.
+        let justArrived = Date()
+
+        let delay = tick.nextDelay(
+            mode: .aggressive,
+            lastReadingDate: justArrived,
+            lowPowerMode: true
+        )
+
+        XCTAssertGreaterThan(
+            delay, 4 * 60,
+            "Low Power Mode must replace the 60 s train with the CGM-aligned cadence"
+        )
+    }
+
+    func test_lowPowerModeDoesNotTouchNormalMode() {
+        let tick = BackgroundTickCoordinator()
+        let justArrived = Date()
+
+        let withoutLPM = tick.nextDelay(mode: .normal, lastReadingDate: justArrived, lowPowerMode: false)
+        let withLPM = tick.nextDelay(mode: .normal, lastReadingDate: justArrived, lowPowerMode: true)
+
+        XCTAssertEqual(withoutLPM, withLPM, accuracy: 1)
+    }
+}
